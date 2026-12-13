@@ -527,3 +527,55 @@ export async function armProactive(id:string,reason:string,reserve:(key:string)=
  merge:{sessionId:id,prevCount:0,regexes,characterName:character.name,userName:userIdentity?.name??"用户",appId:"chat",appTags:["chat","text"],proactive:true}}))
  throw Error("主动消息云端预约未确认");
 }
+
+// Publish one bounded autonomous profile. All evaluations are rule-based; only
+// accepted contacts call the configured model. Keys/config remain encrypted by
+// the personal-cloud gateway, never copied to the shared site's environment.
+export async function armAutonomy(id:string,reserve:(key:string)=>void){
+ if(!bailoutEnabled()||!(await hasAccountPushSubscription()))throw Error("需要个人云及推送订阅");
+ const [{config:contactConfig,state:contactState},{loadOwnerCalendarPlans}]=await Promise.all([
+   import("./proactive/storage"),import("./calendar-storage")]);
+ const c=contactConfig(id),session=loadChatSessions().find(s=>s.id===id);
+ if(!c.enabled||!c.cloud||!session||session.isGroup)throw Error("自主联系未启用");
+ const history=loadChatMessages(id).filter(m=>!m.isRetracted);
+ const last=history.slice().reverse().find(m=>m.role==="user"||m.role==="assistant");
+ if(!last||last.role==="user"||occupied(id))throw Error("存在待回复消息");
+ const {llmMessages,character,config,preset,regexes,userIdentity}=await buildChatPromptMessages(session,history,{appTags:["chat","text"]});
+ llmMessages.unshift({role:"system",content:contactPrompt("根据之后的生活状态自然联系，不必立即说话")});
+ const now=Date.now(),zone=character.timeZone||Intl.DateTimeFormat().resolvedOptions().timeZone;
+ // Convert calendar wall times using the character's IANA timezone (not host timezone).
+ const stamp=(date:string,time:string)=>{
+   const [y,m,d]=date.split("-").map(Number),[h,min]=time.split(":").map(Number);
+   const target=Date.UTC(y,m-1,d,h,min);
+   let value=target;
+   for(let i=0;i<3;i++){
+     const parts=new Intl.DateTimeFormat("en-CA",{timeZone:zone,year:"numeric",month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit",hourCycle:"h23"}).formatToParts(value);
+     const n=(k:string)=>Number(parts.find(p=>p.type===k)?.value);
+     const actual=Date.UTC(n("year"),n("month")-1,n("day"),n("hour"),n("minute"));
+     value+=target-actual;
+   }
+   return value;
+ };
+ const s=contactState(id);
+ const events=loadOwnerCalendarPlans("character",character.id).flatMap(p=>p.items).map(e=>({
+   id:e.id,title:e.title,start:stamp(e.date,e.startTime),end:stamp(e.date,e.endTime),
+   busy:/会议|驾驶|睡|实验|上课|录音/.test(e.title)
+ })).filter(e=>e.end>now-3600000&&e.start<now+86400000).slice(0,50);
+ const autonomy:import("./proactive/cloud-policy").CloudProfile={
+   version:1,session:id,expires:now+86400000,timezone:zone,userTimezone:Intl.DateTimeFormat().resolvedOptions().timeZone,
+   lastInteraction:Date.parse(last.createdAt),lastContact:s.last,attempts:s.anchor===history.slice().reverse().find(m=>m.role==="user")?.id?s.unanswered:0,
+   seen:s.seen,daily:c.daily,gap:c.gap,limit:c.unanswered,initiative:c.initiative,share:c.share,affection:c.affection,
+   quiet:loadPushQuietHours(),intent:s.intent,events
+ };
+ const triggerKey="auto:"+crypto.randomUUID();
+ reserve(triggerKey);
+ const request=buildProviderRequest(config,preset,toLlmRequestMessages(llmMessages));
+ const response=await personalPushFetch("autonomy",{method:"POST",body:JSON.stringify({
+   triggerKey,kind:"timed_task",executeAt:new Date(now+60000).toISOString(),
+   payload:{request,notify:{title:character.name,url:"/"},autonomy,merge:{
+     sessionId:id,prevCount:0,regexes,characterName:character.name,userName:userIdentity?.name??"用户",
+     appId:"chat",appTags:["chat","text"],proactive:true,autonomyKey:triggerKey,snapshotAnchor:history.slice().reverse().find(m=>m.role==="user")?.id||""
+   }}
+ })});
+ if(!response.ok)throw Error("自主生活快照未确认，请检查云函数和数据库版本");
+}

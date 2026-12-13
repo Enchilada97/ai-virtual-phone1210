@@ -1,4 +1,4 @@
-import {cancelProactive} from "../proactive/runtime";
+import { cancelProactive } from "../proactive/runtime";
 import { browserQueue, type Context, type Batch } from "./core";
 import { scope, pendingState } from "./state";
 import { loadChatMessages } from "../chat-storage";
@@ -93,14 +93,17 @@ export function controller(id: string, send: () => Promise<void>) {
         if (manual) return execute(b, true);
         await arm(b);
       });
-    } ,
-    fire: (version: number, manual = false) =>
-      locked(async () => {
+    },
+    fire: async (version: number, manual = false) => {
+      if (pendingState(id)?.pending?.version !== version) return;
+      await cancelProactive(id);
+      return locked(async () => {
         const b = pendingState(id)?.pending;
         if (!b || b.version !== version || (!manual && Date.now() < b.due))
           return;
         await execute(b, manual);
-      }),
+      });
+    },
     cancel: (version: number) =>
       locked(async () => {
         if (pendingState(id)?.pending?.version !== version) return;

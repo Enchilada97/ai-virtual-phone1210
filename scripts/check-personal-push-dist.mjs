@@ -15,6 +15,9 @@ const pairs = [
 ];
 
 const failures = [];
+const policy = readFileSync(resolve(root,"lib/proactive/cloud-policy.ts"),"utf8");
+if(!readFileSync(resolve(root,"supabase/functions/push-generate/index.ts"),"utf8").includes(
+  "// BEGIN AUTONOMY POLICY\n"+policy+"// END AUTONOMY POLICY\n")) failures.push("云端自主联系策略与测试源文件不一致");
 for (const [source, output] of pairs) {
   const sourceText = readFileSync(resolve(root, source), "utf8");
   const outputText = readFileSync(resolve(root, output), "utf8");

@@ -3556,7 +3556,7 @@ export function ChatRoom({ session, onBack, onDeleted }: ChatRoomProps) {
     };
 
     const triggerAIResponse = async (delayedBatch = false) => {
-        try { await cancelProactive(session.id); } catch(error){showChatToast(String(error));return;}
+        try { if(!delayedBatch)await cancelProactive(session.id); } catch(error){showChatToast(String(error));return;}
         if (isGeneratingRef.current) {
             if (activeGenerationRuns.has(session.id)) return;
             // 上一轮被外部取消/顶替后收尾提前返回过，标记已是陈旧状态：复位后继续本次请求

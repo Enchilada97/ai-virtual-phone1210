@@ -139,14 +139,14 @@ export function ProactiveSettings({ id }: { id: string }) {
                 checked={value.cloud}
                 onChange={(e) => void change({ cloud: e.target.checked })}
               />
-              由个人云发送已决策的单次消息（会上传本轮请求快照，需新版云函数）
+              个人云持续评估（上传24小时有效快照，需新版云函数及数据库）
             </label>
           )}
           <span>
-            本地每15分钟评估动机；角色时间07—23点可联系。当前不会在关网页后持续生成新生活事件。
+            本地或云端每15分钟评估动机；角色时间07—23点可联系。离线快照最长有效24小时，不凭空生成新生活事件。
           </span>
           <span>
-            今日预留：{s.used} 次（{s.day || "尚未使用"}
+            本地生成预留（云端额度以数据库为准）：{s.used} 次（{s.day || "尚未使用"}
             ）；预留失败也不返还预算，避免费用不明时重复请求。
           </span>
           {s.uncertain && (

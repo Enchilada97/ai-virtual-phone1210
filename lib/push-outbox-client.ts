@@ -181,6 +181,12 @@ export async function consumeServerOutbox(options?: { silent?: boolean; force?: 
 
                     const followUpIndex = typeof meta.followUpIndex === "number" ? meta.followUpIndex : undefined;
                     const existingMessages = loadChatMessages(sessionId);
+                    const autonomousMeta=meta as {autonomyKey?:string;snapshotAnchor?:string};
+                    if(autonomousMeta.autonomyKey?.startsWith("auto:") &&
+                       existingMessages.slice().reverse().find(m=>m.role==="user")?.id!==(autonomousMeta.snapshotAnchor||undefined)){
+                        consumedIds.push(entry.id);
+                        continue; // Old snapshot may have been in flight when new user message arrived.
+                    }
                     if (followUpIndex && existingMessages.some(m => m.role === "assistant" && m.followUpIndex === followUpIndex)) {
                         consumedIds.push(entry.id);
                         if (entry.trigger_key) handledTriggerKeys.add(entry.trigger_key);
@@ -229,7 +235,7 @@ export async function consumeServerOutbox(options?: { silent?: boolean; force?: 
                         { silent: options?.silent !== false, ...(shortcutMarker ? { shortcutMarker } : {}) },
                     );
                     if(entry.trigger_key?.startsWith("delay:")){
-                        await proactiveDelivered(sessionId,entry.trigger_key);
+                        await proactiveDelivered(sessionId, typeof (meta as {autonomyKey?:string}).autonomyKey==="string" ? (meta as {autonomyKey:string}).autonomyKey : entry.trigger_key);
                         await controller(sessionId,async()=>{}).delivered(entry.trigger_key);
                     }
                     if (!(meta as {proactive?:boolean}).proactive && hasVisible && newCount < 10) scheduleFollowUp(sessionId, newCount, stateValues);

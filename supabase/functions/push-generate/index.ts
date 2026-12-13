@@ -1,3 +1,154 @@
+// BEGIN AUTONOMY POLICY
+// Copied verbatim between policy markers in push-generate by the build script.
+export type CloudProfile = {
+  version: 1;
+  session: string;
+  expires: number;
+  timezone: string;
+  userTimezone: string;
+  lastInteraction: number;
+  lastContact: number;
+  attempts: number;
+  seen: string[];
+  daily: number;
+  gap: number;
+  limit: number;
+  initiative: number;
+  share: boolean;
+  affection: boolean;
+  quiet: string;
+  intent?: { id: string; topic: string; due: number; expires: number };
+  events: {
+    id: string;
+    title: string;
+    start: number;
+    end: number;
+    busy: boolean;
+  }[];
+};
+export function evaluateCloud(p: CloudProfile, now: number, random: number) {
+  const next = now + 15 * 60000;
+  if (p.version !== 1 || !Number.isFinite(p.expires) || now >= p.expires)
+    return { kind: "stop" as const, reason: "快照已过期" };
+  if (p.attempts >= Math.max(1, Math.min(3, p.limit)))
+    return { kind: "stop" as const, reason: "等待用户回应" };
+  const hour = (zone: string) =>
+    Number(
+      new Intl.DateTimeFormat("en-US", {
+        timeZone: zone,
+        hour: "2-digit",
+        hourCycle: "h23",
+      }).format(now),
+    );
+  const h = hour(p.timezone);
+  const quiet = p.quiet.match(
+    /^(\d{1,2}):(\d{2})\s*[-~—]\s*(\d{1,2}):(\d{2})$/,
+  );
+  let inQuiet = false;
+  if (quiet) {
+    const parts = new Intl.DateTimeFormat("en-US", {
+      timeZone: p.userTimezone,
+      hour: "2-digit",
+      minute: "2-digit",
+      hourCycle: "h23",
+    }).formatToParts(now);
+    const m =
+      Number(parts.find((x) => x.type === "hour")?.value) * 60 +
+      Number(parts.find((x) => x.type === "minute")?.value);
+    const from = +quiet[1] * 60 + +quiet[2],
+      to = +quiet[3] * 60 + +quiet[4];
+    inQuiet =
+      from === to || (from < to ? m >= from && m < to : m >= from || m < to);
+  }
+  if (
+    h < 7 ||
+    h >= 23 ||
+    inQuiet ||
+    p.events.some((e) => e.busy && e.start <= now && now < e.end)
+  )
+    return { kind: "wait" as const, next, reason: "睡眠、忙碌或免打扰" };
+  if (now - p.lastContact < Math.max(15, p.gap) * 60000)
+    return {
+      kind: "wait" as const,
+      next: Math.max(next, p.lastContact + p.gap * 60000),
+      reason: "联系冷却",
+    };
+  if (
+    p.intent &&
+    p.intent.due <= now &&
+    now < p.intent.expires &&
+    !p.seen.includes(p.intent.id)
+  )
+    return {
+      kind: "send" as const,
+      next,
+      reason: p.intent.topic,
+      event: p.intent.id,
+    };
+  const event = p.share
+    ? p.events.find(
+        (e) => e.end <= now && now - e.end < 3600000 && !p.seen.includes(e.id),
+      )
+    : undefined;
+  if (event) {
+    if (random < Math.max(0, Math.min(100, p.initiative)) / 100)
+      return {
+        kind: "send" as const,
+        next,
+        reason: "刚结束" + event.title,
+        event: event.id,
+      };
+    return {
+      kind: "wait" as const,
+      next,
+      reason: "本次日程不联系",
+      event: event.id,
+    };
+  }
+  if (
+    p.affection &&
+    now - p.lastInteraction > 3 * 3600000 &&
+    random < (0.15 * Math.max(0, Math.min(100, p.initiative))) / 100
+  )
+    return {
+      kind: "send" as const,
+      next,
+      reason: "自然想起对方，不催促、不责备，不重复问候",
+      event: "affection:" + now,
+    };
+  return { kind: "wait" as const, next, reason: "无明确联系动机" };
+}
+
+export function injectCloudContext(
+  body: Record<string, unknown>,
+  provider: string,
+  note: string,
+) {
+  if (provider === "gemini") {
+    const prior = body.systemInstruction as { parts?: unknown[] } | undefined;
+    return {
+      ...body,
+      systemInstruction: { parts: [...(prior?.parts || []), { text: note }] },
+    };
+  }
+  if (provider === "anthropic") {
+    const prior = body.system;
+    return {
+      ...body,
+      system: Array.isArray(prior)
+        ? [...prior, { type: "text", text: note }]
+        : String(prior || "") + "\n" + note,
+    };
+  }
+  return {
+    ...body,
+    messages: [
+      { role: "system", content: note },
+      ...(Array.isArray(body.messages) ? body.messages : []),
+    ],
+  };
+}
+// END AUTONOMY POLICY
 // 离线推送·兜底生成执行器（Supabase Edge Function 版）
 // 部署：Dashboard → Edge Functions → 新建函数 push-generate → 粘贴本文件 →
 //      关闭 JWT 校验（Enforce JWT verification = off，本函数用 cron_secret 自校验）
@@ -265,6 +416,7 @@ async function decryptPayload(payload: EncryptedPayload, serviceKey: string): Pr
 type JobRow = { id: string; user_id: string; trigger_key: string; kind: string; payload: EncryptedPayload };
 type SubscriptionRow = { endpoint: string; p256dh: string; auth: string };
 type JobPayload = {
+  autonomy?: CloudProfile;
   request: { url: string; headers: Record<string, string>; body: Record<string, unknown>; providerKind: ProviderKind };
   shortcut?: {
     commandId: string;
@@ -498,7 +650,7 @@ Deno.serve(async (req: Request) => {
   }
   // 分段进度：卡死时 result_note 会停在最后完成的一步，精确定位死点
   const startedAt = Date.now();
-  const progress = (note: string) => rest(`push_jobs?id=eq.${encodeURIComponent(job.id)}`, {
+  const progress = (note: string) => rest(`push_jobs?id=eq.${encodeURIComponent(job.id)}&status=eq.running`, {
     method: "PATCH",
     body: JSON.stringify({ result_note: `[${Math.round((Date.now() - startedAt) / 1000)}s] ${note}`.slice(0, 300), updated_at: new Date().toISOString() }),
   }).catch(() => undefined);
@@ -511,6 +663,38 @@ Deno.serve(async (req: Request) => {
       return;
     }
     const payload = JSON.parse(await decryptPayload(job.payload, payloadKey)) as JobPayload;
+    const autonomous=job.trigger_key.startsWith("auto:")?payload.autonomy:undefined;
+    if(job.trigger_key.startsWith("auto:") && !autonomous){await finish("failed","autonomy profile missing");return}
+    const stillActive=async()=>{
+      if(!autonomous)return true;
+      const r=await rest(`push_jobs?id=eq.${encodeURIComponent(job.id)}&status=eq.running&select=id`);
+      return r.ok&&(await r.json()).length===1;
+    };
+    const requeue=async(at:number)=>{
+      const r=await rest(`push_jobs?id=eq.${encodeURIComponent(job.id)}&status=eq.running`,{
+        method:"PATCH",body:JSON.stringify({status:"pending",execute_at:new Date(at).toISOString(),
+          payload:await encryptPayload(JSON.stringify(payload),payloadKey),updated_at:new Date().toISOString()})
+      });
+      if(!r.ok)throw Error("autonomy reschedule failed");
+    };
+    if(autonomous){
+      const now=Date.now(),decision=evaluateCloud(autonomous,now,Math.random());
+      if(decision.kind==="stop"){await finish("done",decision.reason);return}
+      if(decision.event)autonomous.seen=[...autonomous.seen,decision.event].slice(-50);
+      if(decision.kind==="wait"){await requeue(decision.next);return}
+      if(!await stillActive()){await finish("done","cancelled before request");return}
+      const budget=await rest("rpc/reserve_autonomy_budget",{method:"POST",body:JSON.stringify({
+        p_owner:job.user_id,p_session:autonomous.session,p_limit:autonomous.daily
+      })});
+      if(!budget.ok)throw Error("autonomy budget RPC unavailable; redeploy schema");
+      if(await budget.json()!==true){await requeue(now+3600000);return}
+      // Reserve before request, never refund unknown outcomes or retry automatically.
+      autonomous.attempts++;autonomous.lastContact=now;
+      const note="当前真实时间："+new Date(now).toISOString()+"。本次主动联系动机："+JSON.stringify(decision.reason)+
+        "。快照是过去记录，不代表用户刚发了消息。不要重复问候或已知事实；仅文字，不执行工具或通话。";
+      payload.request.body=injectCloudContext(payload.request.body,payload.request.providerKind,note);
+      payload.merge={...payload.merge,proactive:true,autonomyKey:job.trigger_key};
+    }
     let shortcutStoragePath = "";
 
     if (job.kind === "shortcut_resume" && payload.shortcut) {
@@ -604,6 +788,7 @@ Deno.serve(async (req: Request) => {
     const timeout = setTimeout(() => controller.abort(), 300_000);
     let llmResponse: Response;
     try {
+      if(!await stillActive()){await finish("done","cancelled before model");return}
       llmResponse = await fetch(payload.request.url, {
         method: "POST",
         headers: payload.request.headers,
@@ -620,6 +805,11 @@ Deno.serve(async (req: Request) => {
     }
     const data = await llmResponse.json();
     let rawText = extractResponseText(payload.request.providerKind, data).trim();
+    if(autonomous){
+      rawText=rawText.replace(/<(?:contact-intent|phone-state)\b[^>]*>[\s\S]*?(?:<\/(?:contact-intent|phone-state)>|$)/gi,"")
+        .replace(/【快捷动作[：:][^】\n]{1,60}】/g,"").replace(/【发到微信】/g,"")
+        .replace(/[\[【](?:我向[^\]】\r\n]{1,80}发起了语音通话|我发起了语音通话|拨打电话)[\]】]/g,"").trim();
+    }
     if (!rawText) {
       await finish("failed", "empty response");
       return;
@@ -1044,6 +1234,7 @@ Deno.serve(async (req: Request) => {
       return;
     }
 
+    if(!await stillActive()){await finish("done","cancelled result suppressed");return}
     await progress(`llm ok, ${rawText.length} chars${deliverAsCall ? ", call" : ""}`);
     const outboxResponse = await rest("push_outbox", {
       method: "POST",
@@ -1052,7 +1243,7 @@ Deno.serve(async (req: Request) => {
         user_id: job.user_id,
         job_id: job.id,
         session_id: payload.merge?.sessionId ?? null,
-        trigger_key: job.trigger_key,
+        trigger_key: autonomous?job.trigger_key+":"+autonomous.attempts:job.trigger_key,
         raw_text: rawText,
         meta: {
           ...(payload.merge ?? {}),
@@ -1203,6 +1394,17 @@ Deno.serve(async (req: Request) => {
       }).catch(() => undefined);
     }
 
+    if(autonomous && autonomous.attempts<autonomous.limit && Date.now()<autonomous.expires){
+      // Retain actual generated prose for later cycles; no additional model call.
+      const body=payload.request.body;
+      if(payload.request.providerKind==="gemini"){
+        body.contents=[...(Array.isArray(body.contents)?body.contents:[]),{role:"model",parts:[{text:rawText}]},{role:"user",parts:[{text:"自动检查：无用户新消息，不重复上一条，仅按新的有效动机联系。"}]}];
+      }else{
+        body.messages=[...(Array.isArray(body.messages)?body.messages:[]),{role:"assistant",content:rawText},{role:"user",content:"自动检查：无用户新消息，不重复上一条，仅按新的有效动机联系。"}];
+      }
+      await requeue(Date.now()+Math.max(15,autonomous.gap)*60000);
+      return;
+    }
     await finish("done", `generated, pushed ${pushed}${shortcutActionNote ? `, ${shortcutActionNote}` : ""}${pushErrors.length ? `, errors: ${pushErrors.slice(0, 3).join(" | ")}` : ""}`);
   } catch (err) {
     await finish("failed", err instanceof Error ? err.message : String(err));

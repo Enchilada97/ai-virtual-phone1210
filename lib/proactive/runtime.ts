@@ -1,3 +1,4 @@
+import {isPersonalPushCloudActive} from "../personal-push-cloud";
 import { isWithinPushQuietHours } from "../push-client";
 import { scope, occupied, read } from "../delayed-reply/state";
 import { latest, changed } from "../delayed-reply/runtime";
@@ -12,20 +13,22 @@ let lastPoll = 0;
 export async function cancelProactive(id: string) {
   const { key } = scope(id),
     marker = key + ":proactive-ticket";
-  if (!localStorage.getItem(marker)) return;
+  if (!localStorage.getItem(marker) && !isPersonalPushCloudActive()) return;
   await navigator.locks.request(key + ":control", async () => {
     const ticket = localStorage.getItem(marker);
-    if (!ticket) return;
-    const r = await personalPushFetch("delayed", {
+    if (!ticket && !isPersonalPushCloudActive()) return;
+    const r = await personalPushFetch(!ticket||ticket.startsWith("auto:")?"autonomy":"delayed", {
       method: "DELETE",
-      body: JSON.stringify({ triggerKey: ticket }),
+      body: JSON.stringify(ticket?{triggerKey:ticket}:{sessionId:id}),
     });
     if (!r.ok || (await r.json()).taken !== true)
       throw Error("主动消息已由云端接管或状态未知");
     localStorage.removeItem(marker);
+    localStorage.removeItem(key+":autonomy-anchor");
   });
 }
 export async function delivered(id: string, key: string) {
+  if(key.startsWith("auto:"))return;
   if (localStorage.getItem(scope(id).key + ":proactive-ticket") === key)
     localStorage.removeItem(scope(id).key + ":proactive-ticket");
 }
@@ -54,6 +57,20 @@ export async function pollProactive(
           s = state(id),
           key = scope(id).key;
         if (localStorage.getItem(key + ":proactive-ticket")) return;
+        if(c.cloud){
+          const last=latest(id);
+          const user=loadChatMessages(id).slice().reverse().find(m=>m.role==="user");
+          if(!last||last.role==="user"||occupied(id)||busy(id)||s.uncertain)return;
+          const anchor=JSON.stringify([user?.id||"",c]);
+          if(localStorage.getItem(key+":autonomy-anchor")===anchor)return;
+          try{
+            const {armAutonomy}=await import("../push-bailout-client");
+            await armAutonomy(id,k=>localStorage.setItem(key+":proactive-ticket",k));
+            localStorage.setItem(key+":autonomy-anchor",anchor);
+            log(id,"已同步24小时内有效的自主生活快照；云端规则评估不请求模型");
+          }catch(e){s.uncertain=true;save(id,s);log(id,String(e))}
+          return;
+        }
         const char = loadCharacters().find((ch) => ch.id === session.contactId);
         if (!char) return;
         const parts = new Intl.DateTimeFormat("en-CA", {
