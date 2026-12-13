@@ -1,3 +1,6 @@
+import { controller, inRoom } from "./delayed-reply/runtime";
+import { occupied,pendingState,scope,read as readDelay } from "./delayed-reply/state";
+import { kvRemove } from "./kv-db";
 /**
  * Background follow-up service.
  * Runs independently of any React component — fires follow-ups
@@ -6,6 +9,7 @@
  */
 
 import {
+    CHAT_MESSAGES_DELETED_EVENT,
     loadChatSessions,
     loadChatMessages,
     pushChatMessage,
@@ -44,11 +48,6 @@ import {
     isPendingChatGeneratedImageMessage,
 } from "./generated-image-retry";
 import {
-    loadTimedWakeSchedules,
-    removeTimedWakeSchedule,
-    type TimedWakeSchedule,
-} from "./timed-wake-storage";
-import {
     getMenstrualPeriodCareEvent,
     hasMenstrualPeriodCareTriggered,
     loadMenstrualConfig,
@@ -73,21 +72,12 @@ function resolveFollowUpSenderName(sessionId: string): string {
     return loadCharacters().find(character => character.id === sess.contactId)?.name?.trim() || "角色";
 }
 
-function resolveTimedWakeElapsedMinutes(sched: TimedWakeSchedule, history: ChatMessage[], atMs: number): number {
-    if (sched.source === "user") {
-        const lastUser = [...history].reverse().find(message => message.role === "user");
-        const lastUserAt = lastUser ? Date.parse(lastUser.createdAt) : sched.createdAt;
-        return Math.max(1, Math.round((atMs - lastUserAt) / 60000));
-    }
-    return Math.max(1, Math.round((atMs - sched.createdAt) / 60000));
-}
 
 // ── Module state ───────────────────────────────────────────
 let stopInterval: (() => void) | null = null;
 let periodCareUpdateHandler: (() => void) | null = null;
 const firingSet = new Set<string>(); // sessions currently mid-API-call
 const cancelledWhileFiring = new Set<string>(); // cancelled during in-flight API call
-const timedWakeFiringSet = new Set<string>();
 const periodCareFiringSet = new Set<string>();
 const backgroundReplyFiringSet = new Set<string>();
 // 正在后台生成回复的会话（追问/定时唤醒/经期关心/统一后台回复）。
@@ -122,12 +112,24 @@ function extendScheduledOutboxGrace(): void {
 
 // ── Public API ─────────────────────────────────────────────
 
+function pruneDeleted(event:Event) {
+    const messages = (event as CustomEvent<{messages:ChatMessage[]}>).detail.messages;
+    const ids = new Set(messages.map(m=>m.sessionId));
+    for (const id of ids) {
+        if (!navigator.locks || !pendingState(id)?.pending) continue;
+        void controller(id,async()=>{}).prune(messages.filter(m=>m.sessionId===id).map(m=>m.id))
+            .catch(()=>console.warn("[Delayed] cloud cancellation not confirmed"));
+    }
+}
 export function startFollowUpService() {
     if (stopInterval) return; // already running
+    kvRemove("ai_phone_timed_wake_schedules_v1");
+    void cancelBailoutPrefix("timedwake:");
     console.log("[FollowUp] Service started, polling every", POLL_INTERVAL_MS, "ms");
     extendScheduledOutboxGrace();
     stopInterval = bgSetInterval(pollSchedules, POLL_INTERVAL_MS);
     if (typeof window !== "undefined") {
+        window.addEventListener(CHAT_MESSAGES_DELETED_EVENT,pruneDeleted);
         periodCareUpdateHandler = () => {
             lastPeriodCarePollAt = 0;
             pollMenstrualPeriodCare(Date.now());
@@ -147,6 +149,7 @@ export function startFollowUpService() {
 export function stopFollowUpService() {
     if (stopInterval) { stopInterval(); stopInterval = null; }
     if (typeof window !== "undefined" && periodCareUpdateHandler) {
+        window.removeEventListener(CHAT_MESSAGES_DELETED_EVENT,pruneDeleted);
         window.removeEventListener("menstrual-period-care-updated", periodCareUpdateHandler);
         periodCareUpdateHandler = null;
     }
@@ -204,7 +207,8 @@ export function scheduleFollowUp(sessionId: string, count: number, stateValues?:
     void armFollowUpBailout(sessionId, count, delaySec, fireAt);
 }
 
-export async function requestBackgroundChatReply(sessionId: string): Promise<{ ok: boolean; skipped?: string }> {
+export async function requestBackgroundChatReply(sessionId: string, delayedBatch=false): Promise<{ ok: boolean; skipped?: string }> {
+    if (!delayedBatch && occupied(sessionId)) return {ok:false,skipped:"delayed"};
     if (backgroundReplyFiringSet.has(sessionId)) return { ok: false, skipped: "already_running" };
     const session = loadChatSessions().find(s => s.id === sessionId);
     if (!session) return { ok: false, skipped: "missing_session" };
@@ -217,7 +221,7 @@ export async function requestBackgroundChatReply(sessionId: string): Promise<{ o
         const rounds = await generateBackgroundCompletionRounds(
             session,
             latestMessages,
-            { appTags: session.isGroup ? undefined : ["chat", "text"] },
+            { delayedBatch, appTags: session.isGroup ? undefined : ["chat", "text"] },
         );
         if (isBackgroundGenerationCancelled(session.id)) return { ok: false, skipped: "cancelled" };
         const { hasVisible, stateValues } = await saveBackgroundCompletionRounds(
@@ -252,7 +256,8 @@ export function cancelFollowUp(sessionId: string) {
     cancelFollowUpBailout(sessionId);
     // 用户发了消息：冷场重连计数清零，按新周期重挂服务端预约
     const idleRule = resetIdleReconnectForSession(sessionId);
-    if (idleRule) void armIdleReconnectBailout({ ...idleRule, consecutiveCount: 0 });
+    if (idleRule && readDelay(scope(sessionId).key+":max")) void cancelBailoutPrefix(`idle:${idleRule.id}:`);
+    else if (idleRule) void armIdleReconnectBailout({ ...idleRule, consecutiveCount: 0 });
     // If an API call is already in-flight, mark it for cancellation
     if (firingSet.has(sessionId)) {
         cancelledWhileFiring.add(sessionId);
@@ -350,11 +355,28 @@ async function saveBackgroundCompletionRounds(
     return { hasVisible, newCount, stateValues };
 }
 
+const checking = new Set<string>();
+const pausedUntil = new Map<string,number>();
+function pollDelayed(now:number) {
+    if (!navigator.locks) return;
+    for (const {id,isGroup} of loadChatSessions()) {
+        if(isGroup||inRoom(id)||checking.has(id)||isBackgroundReplyGenerating(id)||(pausedUntil.get(id)||0)>now) continue;
+        const b=pendingState(id)?.pending;
+        if(!b||b.due>now||!readDelay(scope(id).key+":max"))continue;
+        checking.add(id);
+        void controller(id,async()=>{
+            const response=await requestBackgroundChatReply(id,true);
+            if(!response.ok)throw Error("后台生成结果未知");
+        }).fire(b.version).catch(()=>pausedUntil.set(id,Date.now()+60000)).finally(()=>checking.delete(id));
+    }
+}
 function pollSchedules() {
     try {
         const schedules = loadAllFollowUpSchedules();
         const now = Date.now();
+        pollDelayed(now);
         for (const sched of schedules) {
+            if (occupied(sched.sessionId)) continue;
             if (sched.fireAt > now) {
                 const remainSec = Math.round((sched.fireAt - now) / 1000);
                 if (remainSec % 10 === 0) console.log(`[FollowUp] Waiting: session=${sched.sessionId}, ${remainSec}s remaining`);
@@ -364,22 +386,10 @@ function pollSchedules() {
             console.log(`[FollowUp] Firing now for session=${sched.sessionId}, count=${sched.count}`);
             fireFollowUp(sched); // intentionally not awaited — fire & forget
         }
-        pollTimedWakeSchedules(now);
         pollMenstrualPeriodCare(now);
         pollIdleReconnect(now);
     } catch (e) {
         console.error("[FollowUp] pollSchedules error:", e);
-    }
-}
-
-function pollTimedWakeSchedules(now: number) {
-    const schedules = loadTimedWakeSchedules();
-    for (const sched of schedules) {
-        if (sched.fireAt > now) continue;
-        if (timedWakeFiringSet.has(sched.id)) continue;
-        if (now < scheduledOutboxGraceUntil) continue;
-        console.log(`[TimedWake] Firing now for session=${sched.sessionId}`);
-        fireTimedWake(sched);
     }
 }
 
@@ -408,7 +418,7 @@ function pollMenstrualPeriodCare(now: number) {
     for (const characterId of selectedIds) {
         if (hasMenstrualPeriodCareTriggered(characterId, event.cycleKey)) continue;
         const session = latestSessionByCharacter.get(characterId);
-        if (!session) continue;
+        if (!session || occupied(session.id)) continue;
         const firingKey = `${characterId}:${event.cycleKey}`;
         if (periodCareFiringSet.has(firingKey)) continue;
         console.log(`[PeriodCare] Firing now for session=${session.id}, cycle=${event.cycleKey}`);
@@ -543,7 +553,7 @@ function pollIdleReconnect(now: number) {
     lastIdleReconnectPollAt = now;
 
     for (const rule of loadIdleReconnectRules()) {
-        if (idleReconnectFiringSet.has(rule.id)) continue;
+        if (occupied(rule.sessionId)||idleReconnectFiringSet.has(rule.id)) continue;
         if (firingSet.has(rule.sessionId)) continue;
         // 追问链正在管这个会话时不叠加打扰
         if (loadAllFollowUpSchedules().some(sched => sched.sessionId === rule.sessionId)) continue;
@@ -627,70 +637,6 @@ async function fireIdleReconnect(rule: IdleReconnectRule, lastUserAt: number) {
     }
 }
 
-async function fireTimedWake(sched: TimedWakeSchedule) {
-    timedWakeFiringSet.add(sched.id);
-    removeTimedWakeSchedule(sched.id);
-    // 本地接手触发：撤销服务端兜底预约（生成中被杀由发送保险单接管）
-    cancelBailoutKey(`timedwake:${sched.id}`);
-
-    try {
-        const sessions = loadChatSessions();
-        const session = sessions.find(s => s.id === sched.sessionId);
-        if (!session || session.contactId !== sched.characterId) return;
-
-        const latestMessages = loadChatMessages(session.id);
-        const elapsedMinutes = resolveTimedWakeElapsedMinutes(sched, latestMessages, Date.now());
-
-        console.log("[TimedWake] Dispatching followup-started for session:", session.id);
-        backgroundGeneratingSessions.add(session.id);
-        window.dispatchEvent(new CustomEvent("followup-started", { detail: { sessionId: session.id } }));
-
-        // 用户创建的定时只提供沉默时长语境；角色工具约的保留"你当时想着"视角。
-        const wakeTag = sched.source === "user" ? "user_timed_wake" : "timed_wake";
-        const rounds = await generateBackgroundCompletionRounds(
-            session,
-            latestMessages,
-            {
-                appTags: ["chat", "text", wakeTag],
-                timedWakeElapsedMinutes: elapsedMinutes,
-                timedWakeIntent: sched.intent,
-            },
-        );
-
-        if (isBackgroundGenerationCancelled(session.id)) {
-            window.dispatchEvent(new CustomEvent("followup-fired", { detail: { sessionId: session.id } }));
-            return;
-        }
-
-        const { hasVisible, stateValues } = await saveBackgroundCompletionRounds(
-            rounds,
-            session.id,
-            0,
-            undefined,
-            latestMessages,
-        );
-        console.log(`[TimedWake] Result: hasVisible=${hasVisible}`);
-
-        if (hasVisible) {
-            scheduleFollowUp(session.id, 0, stateValues);
-        }
-
-        window.dispatchEvent(new CustomEvent("followup-fired", { detail: { sessionId: session.id } }));
-    } catch (error: any) {
-        console.error("[TimedWake] Error:", error);
-        const failureLabel = sched.source === "user" ? "定时主动消息" : "稍后主动联系";
-        pushChatMessage({
-            sessionId: sched.sessionId,
-            role: "system",
-            content: `⚠️ ${failureLabel}失败: ${error?.message || String(error)}`,
-        });
-        window.dispatchEvent(new CustomEvent("followup-fired", { detail: { sessionId: sched.sessionId } }));
-    } finally {
-        backgroundGeneratingSessions.delete(sched.sessionId);
-        cancelledBackgroundSessions.delete(sched.sessionId);
-        timedWakeFiringSet.delete(sched.id);
-    }
-}
 
 async function fireMenstrualPeriodCare(input: {
     sessionId: string;

@@ -3553,7 +3553,7 @@ export function ChatRoom({ session, onBack, onDeleted }: ChatRoomProps) {
         return sent;
     };
 
-    const triggerAIResponse = async () => {
+    const triggerAIResponse = async (delayedBatch = false) => {
         if (isGeneratingRef.current) {
             if (activeGenerationRuns.has(session.id)) return;
             // 上一轮被外部取消/顶替后收尾提前返回过，标记已是陈旧状态：复位后继续本次请求
@@ -3752,6 +3752,7 @@ export function ChatRoom({ session, onBack, onDeleted }: ChatRoomProps) {
                 let pendingReasoning: string | undefined;
 
                 const result = await generateChatCompletion(session, latestMessages, {
+                    delayedBatch,
                     appTags: theaterMode ? ["chat"] : ["chat", "text"],
                     signal: generationRun.controller.signal,
                 }, {
@@ -3860,6 +3861,7 @@ export function ChatRoom({ session, onBack, onDeleted }: ChatRoomProps) {
                 content: `⚠️ 发送失败: ${error?.message || String(error)}`
             });
             setMessages(prev => [...prev, errorMsg]);
+            if(delayedBatch)throw error;
         } finally {
             if (finishGenerationRun(session.id, generationRunId)) {
                 isGeneratingRef.current = false;
@@ -3919,12 +3921,12 @@ export function ChatRoom({ session, onBack, onDeleted }: ChatRoomProps) {
                 if (detail) detail.busy = true;
                 return;
             }
-            void triggerAIResponse();
+            void delayed.manual();
         };
 
         window.addEventListener(CHAT_REQUEST_REPLY_EVENT, handleCustomAppReplyRequest);
         return () => window.removeEventListener(CHAT_REQUEST_REPLY_EVENT, handleCustomAppReplyRequest);
-    }, [session.contactId, session.id, session.isGroup, syncMessagesFromStorage, triggerAIResponse]);
+    }, [session.contactId, session.id, session.isGroup, syncMessagesFromStorage, delayed.manual]);
 
     // 围观群/被禁言时用户不能发言
     const ensureGroupSpeakPermission = (): boolean => {
@@ -4376,6 +4378,7 @@ export function ChatRoom({ session, onBack, onDeleted }: ChatRoomProps) {
 
         const contextMessages = messages.slice(0, msgIndex);
 
+        if(delayed.enabled && !(await delayed.cancel())) return;
         // Delete this message and everything after it
         deleteChatMessagesFrom(msgId);
         setMessages(prev => prev.slice(0, msgIndex));
@@ -4393,6 +4396,7 @@ export function ChatRoom({ session, onBack, onDeleted }: ChatRoomProps) {
 
     const handleRetractMessage = (msgId: string) => {
         retractChatMessage(msgId);
+        delayed.prune([msgId]);
         setMessages(prev => prev.map(m => m.id === msgId ? { ...m, isRetracted: true } : m));
         setActiveMessageId(null);
     };

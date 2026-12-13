@@ -28,8 +28,7 @@ import { requestNotificationPermission } from "@/lib/browser-notification";
 import { disableOfflinePush, enableOfflinePush, getOfflinePushState, isShellEnvironment, loadPushQuietHours, savePushQuietHours, sendTestOfflinePush, type OfflinePushState } from "@/lib/push-client";
 import { isPersonalPushCloudActive, setPersonalPushCloudScheduled } from "@/lib/personal-push-cloud";
 import { loadPushCloudScheduled, savePushCloudScheduled } from "@/lib/cloud-deploy-status";
-import { armIdleReconnectBailout, armTimedWakeBailout, cancelBailoutKey, cancelBailoutPrefix } from "@/lib/push-bailout-client";
-import { loadTimedWakeSchedules, makeTimedWakeId, removeTimedWakeSchedule, saveTimedWakeSchedule, type TimedWakeSchedule } from "@/lib/timed-wake-storage";
+import { armIdleReconnectBailout, cancelBailoutPrefix } from "@/lib/push-bailout-client";
 import { IDLE_RECONNECT_MAX_CONSECUTIVE, loadIdleReconnectRules, removeIdleReconnectRule, upsertIdleReconnectRule, type IdleReconnectRule } from "@/lib/idle-reconnect-storage";
 import { addChatContact, createOrGetSession } from "@/lib/chat-storage";
 import { kvGet, kvSet, kvRemove } from "@/lib/kv-db";
@@ -419,8 +418,8 @@ export function UserProfilePanel({ onClose, className }: UserProfilePanelProps) 
                         <button className="flex items-center gap-3 py-3.5 w-full" onClick={() => { window.dispatchEvent(new CustomEvent("chat-hide-tabbar", { detail: true })); setShowPushSettings(true); }}>
                             <Satellite size={18} className="text-[var(--c-icon)] opacity-70" strokeWidth={1.25}/>
                             <div className="flex flex-col flex-1 text-left gap-0.5">
-                                <span className="ts-14 font-semibold text-[var(--c-text-title)]">离线推送与定时消息</span>
-                                <span className="ts-11 text-[var(--c-text)] opacity-70">关掉后台也能收到推送、安静时段、定时主动消息</span>
+                                <span className="ts-14 font-semibold text-[var(--c-text-title)]">离线推送与冷场重连</span>
+                                <span className="ts-11 text-[var(--c-text)] opacity-70">关掉后台也能收到推送、安静时段、冷场重连</span>
                             </div>
                             <ChevronRight size={16} className="text-[var(--c-icon)] opacity-50" />
                         </button>
@@ -1199,19 +1198,14 @@ function OfflinePushSettingsPage({ onBack }: { onBack: () => void }) {
     const [quietEnabled, setQuietEnabled] = useState(Boolean(storedQuiet));
     const [quietStart, setQuietStart] = useState(storedQuiet ? `${storedQuiet[1].padStart(2, "0")}:${storedQuiet[2]}` : "23:00");
     const [quietEnd, setQuietEnd] = useState(storedQuiet ? `${storedQuiet[3].padStart(2, "0")}:${storedQuiet[4]}` : "08:00");
-    const [timedSchedules, setTimedSchedules] = useState<TimedWakeSchedule[]>([]);
     const [idleRules, setIdleRules] = useState<IdleReconnectRule[]>([]);
-    const [tmMode, setTmMode] = useState<"idle" | "once">("idle");
     const [tmCharId, setTmCharId] = useState("");
-    const [tmValue, setTmValue] = useState("60");
-    const [tmUnit, setTmUnit] = useState<"minute" | "hour" | "day">("minute");
     const [tmIdleValue, setTmIdleValue] = useState("5");
     const [tmIdleUnit, setTmIdleUnit] = useState<"minute" | "hour" | "day">("minute");
     const [tmHint, setTmHint] = useState<string | null>(null);
     const [tmBusy, setTmBusy] = useState(false);
 
-    const refreshTimedSchedules = () => {
-        setTimedSchedules(loadTimedWakeSchedules().slice().sort((a, b) => a.fireAt - b.fireAt));
+    const refreshIdleRules = () => {
         setIdleRules(loadIdleReconnectRules().slice().sort((a, b) => a.createdAt - b.createdAt));
     };
 
@@ -1219,7 +1213,7 @@ function OfflinePushSettingsPage({ onBack }: { onBack: () => void }) {
         setIsShellApp(isShellEnvironment());
         setPersonalCloudActive(isPersonalPushCloudActive());
         void getOfflinePushState().then(setOfflinePushState);
-        refreshTimedSchedules();
+        refreshIdleRules();
     }, []);
 
     const handleOfflinePushToggle = async (enabled: boolean) => {
@@ -1292,63 +1286,15 @@ function OfflinePushSettingsPage({ onBack }: { onBack: () => void }) {
         setTmHint(armResult.ok
             ? `已创建：超过 ${amount}${UNIT_LABEL[tmIdleUnit]}没消息时，TA 会主动来找你；服务端离线推送已预约。`
             : `已创建本地规则，但离线推送未预约成功：${armResult.reason}`);
-        refreshTimedSchedules();
+        refreshIdleRules();
     };
 
     const handleDeleteIdleRule = (rule: IdleReconnectRule) => {
         removeIdleReconnectRule(rule.id);
         void cancelBailoutPrefix(`idle:${rule.id}:`);
-        refreshTimedSchedules();
+        refreshIdleRules();
     };
 
-    const handleCreateTimedMsg = async () => {
-        if (tmBusy) return;
-        if (!tmCharId) { setTmHint("请选择角色。"); return; }
-        const amount = Number(tmValue);
-        if (!Number.isFinite(amount) || amount <= 0) { setTmHint("请填写有效的时间间隔。"); return; }
-        const delayMs = amount * UNIT_MS[tmUnit];
-        if (delayMs < 60_000) { setTmHint("间隔至少 1 分钟。"); return; }
-        if (delayMs > 7 * 86_400_000) { setTmHint("间隔最长 7 天。"); return; }
-        addChatContact(tmCharId);
-        const session = createOrGetSession(tmCharId);
-        const now = Date.now();
-        const schedule: TimedWakeSchedule = {
-            id: makeTimedWakeId(session.id),
-            sessionId: session.id,
-            characterId: tmCharId,
-            createdAt: now,
-            fireAt: now + delayMs,
-            delayMinutes: Math.max(1, Math.round(delayMs / 60000)),
-            intent: "主动联系",
-            source: "user",
-        };
-        saveTimedWakeSchedule(schedule);
-        setTmBusy(true);
-        setTmHint("已保存本地定时，正在预约离线推送...");
-        const armResult = await armTimedWakeBailout(schedule);
-        setTmBusy(false);
-        setTmHint(armResult.ok
-            ? `已创建：${amount}${UNIT_LABEL[tmUnit]}后 TA 会主动来找你；服务端离线推送已预约。`
-            : `已创建本地定时，但离线推送未预约成功：${armResult.reason}`);
-        refreshTimedSchedules();
-    };
-
-    const handleDeleteTimedMsg = (schedule: TimedWakeSchedule) => {
-        removeTimedWakeSchedule(schedule.id);
-        cancelBailoutKey(`timedwake:${schedule.id}`);
-        refreshTimedSchedules();
-    };
-
-    const formatFireAt = (fireAt: number) => {
-        const remainMinutes = Math.max(0, Math.round((fireAt - Date.now()) / 60000));
-        const remain = remainMinutes >= 1440
-            ? `${Math.round(remainMinutes / 1440 * 10) / 10} 天后`
-            : remainMinutes >= 60
-                ? `${Math.round(remainMinutes / 60 * 10) / 10} 小时后`
-                : `${remainMinutes} 分钟后`;
-        const absolute = new Date(fireAt).toLocaleString("zh-CN", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" });
-        return `${remain}（${absolute}）`;
-    };
 
     return (
       <>
@@ -1461,24 +1407,8 @@ function OfflinePushSettingsPage({ onBack }: { onBack: () => void }) {
                         </p>
                     </>
                 )}
-                <p className="menu-group-desc mx-2">定时主动消息</p>
+                <p className="menu-group-desc mx-2">冷场重连</p>
                 <div className="menu-group">
-                    <div className="menu-item">
-                        <ProfileSettingsIcon icon={Send} color={BINDING_ACCENTS.preset} />
-                        <div className="menu-label-group">
-                            <span className="menu-label">触发方式</span>
-                        </div>
-                        <div className="menu-right">
-                            <select
-                                className="text-right border-none outline-none ts-13 text-[var(--c-text)] bg-transparent"
-                                value={tmMode}
-                                onChange={e => setTmMode(e.target.value as "idle" | "once")}
-                            >
-                                <option value="idle">长时间没消息时（可重复）</option>
-                                <option value="once">固定时间后（一次）</option>
-                            </select>
-                        </div>
-                    </div>
                     <div className="menu-item">
                         <ProfileSettingsIcon icon={User} color={BINDING_ACCENTS.identity} />
                         <div className="menu-label-group">
@@ -1497,32 +1427,6 @@ function OfflinePushSettingsPage({ onBack }: { onBack: () => void }) {
                             </select>
                         </div>
                     </div>
-                    {tmMode === "once" ? (
-                        <div className="menu-item">
-                            <ProfileSettingsIcon icon={Clock} color={BINDING_ACCENTS.voice} />
-                            <div className="menu-label-group">
-                                <span className="menu-label">多久之后</span>
-                            </div>
-                            <div className="menu-right flex items-center gap-1">
-                                <input
-                                    type="number"
-                                    min={1}
-                                    className="w-[64px] text-right border-none outline-none ts-13 text-[var(--c-text)] bg-transparent"
-                                    value={tmValue}
-                                    onChange={e => setTmValue(e.target.value)}
-                                />
-                                <select
-                                    className="border-none outline-none ts-13 text-[var(--c-text)] bg-transparent"
-                                    value={tmUnit}
-                                    onChange={e => setTmUnit(e.target.value as "minute" | "hour" | "day")}
-                                >
-                                    <option value="minute">分钟</option>
-                                    <option value="hour">小时</option>
-                                    <option value="day">天</option>
-                                </select>
-                            </div>
-                        </div>
-                    ) : (
                         <div className="menu-item">
                             <ProfileSettingsIcon icon={Clock} color={BINDING_ACCENTS.voice} />
                             <div className="menu-label-group">
@@ -1547,20 +1451,18 @@ function OfflinePushSettingsPage({ onBack }: { onBack: () => void }) {
                                 </select>
                             </div>
                         </div>
-                    )}
                     <div className="menu-item" style={{ alignItems: "stretch", flexDirection: "column", gap: 8 }}>
-                        <button className="ui-btn ui-btn-soft-action w-full" onClick={tmMode === "idle" ? handleCreateIdleRule : handleCreateTimedMsg} disabled={tmBusy}>
+                        <button className="ui-btn ui-btn-soft-action w-full" onClick={handleCreateIdleRule} disabled={tmBusy}>
                             {tmBusy ? "创建中..." : "创建"}
                         </button>
                     </div>
                 </div>
                 <p className="menu-group-desc mx-2">
-                    {tmHint || (tmMode === "idle"
-                        ? `你长时间不发消息时 TA 会主动来找你；不回复最多连发 ${IDLE_RECONNECT_MAX_CONSECUTIVE} 次，回复后重新开始计。每个角色一条规则。`
-                        : "每个角色同时仅保留一条，新建会替换旧的。关掉后台由服务端接管生成并推送（需开启离线推送）。")}
+                    {tmHint ||
+                        `你长时间不发消息时 TA 会主动来找你；不回复最多连发 ${IDLE_RECONNECT_MAX_CONSECUTIVE} 次，回复后重新开始计。每个角色一条规则。`}
                 </p>
 
-                {(timedSchedules.length > 0 || idleRules.length > 0) && (
+                {(idleRules.length > 0) && (
                     <>
                         <p className="menu-group-desc mx-2">已排期</p>
                         <div className="menu-group">
@@ -1576,18 +1478,6 @@ function OfflinePushSettingsPage({ onBack }: { onBack: () => void }) {
                                             <span className="menu-desc" style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>长时间没消息时主动来找你</span>
                                         </div>
                                         <button className="ui-btn ui-btn-outline py-1 px-3 ts-12" style={{ whiteSpace: "nowrap", color: "var(--c-danger)" }} onClick={() => handleDeleteIdleRule(rule)}>删除</button>
-                                    </div>
-                                );
-                            })}
-                            {timedSchedules.map(schedule => {
-                                const charName = loadCharacters().find(c => c.id === schedule.characterId)?.name ?? "未知角色";
-                                return (
-                                    <div key={schedule.id} className="menu-item">
-                                        <div className="menu-label-group" style={{ minWidth: 0, flex: 1 }}>
-                                            <span className="menu-label">{charName} · {formatFireAt(schedule.fireAt)}</span>
-                                            <span className="menu-desc" style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>固定时间后主动来找你</span>
-                                        </div>
-                                        <button className="ui-btn ui-btn-outline py-1 px-3 ts-12" style={{ whiteSpace: "nowrap", color: "var(--c-danger)" }} onClick={() => handleDeleteTimedMsg(schedule)}>删除</button>
                                     </div>
                                 );
                             })}

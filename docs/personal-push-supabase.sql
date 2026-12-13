@@ -294,6 +294,7 @@ alter table public.push_server_config enable row level security;
 alter table public.ai_phone_cloud_meta enable row level security;
 alter table public.push_subscriptions enable row level security;
 alter table public.push_jobs enable row level security;
+delete from public.push_jobs where trigger_key like 'timedwake:%' and status='pending';
 alter table public.push_outbox enable row level security;
 alter table public.push_shortcut_commands enable row level security;
 alter table public.push_bridge_config enable row level security;
@@ -338,7 +339,7 @@ select cron.unschedule(jobid)
 select cron.schedule('ai-phone-personal-push-jobs-scan', '* * * * *', $CRON$
   update public.push_jobs
      set status = 'pending', updated_at = now()
-   where status = 'running' and updated_at < now() - interval '20 minutes';
+   where status = 'running' and trigger_key not like 'delay:%' and updated_at < now() - interval '20 minutes';
 
   select net.http_post(
     url     := 'https://__PROJECT_REF__.supabase.co/functions/v1/push-generate',

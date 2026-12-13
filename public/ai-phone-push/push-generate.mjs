@@ -492,6 +492,10 @@ Deno.serve(async (req: Request) => {
     body: JSON.stringify({ status, result_note: note.slice(0, 300), updated_at: new Date().toISOString() }),
   }).catch(() => undefined);
 
+  if (job.trigger_key.startsWith("timedwake:")) {
+    await finish("done","legacy schedule removed");
+    return new Response("retired");
+  }
   // 分段进度：卡死时 result_note 会停在最后完成的一步，精确定位死点
   const startedAt = Date.now();
   const progress = (note: string) => rest(`push_jobs?id=eq.${encodeURIComponent(job.id)}`, {

@@ -614,10 +614,23 @@ Deno.serve(async (request: Request) => {
       }
     }
 
-    if (action === "jobs") {
+    if (action === "delayed" && request.method === "DELETE") {
+      const body = await request.json() as {triggerKey?: string};
+      const key = cleanText(body.triggerKey, 200);
+      if (!/^delay:[a-f0-9-]{36}$/.test(key)) return json({ok:false},400);
+      // Same pending row as the generator's conditional PATCH. Only one can win.
+      const removed = await readJson<{id:string}[]>(await rest(
+        `push_jobs?user_id=eq.${OWNER_ID}&trigger_key=eq.${encodeURIComponent(key)}&status=eq.pending&select=id`,
+        {method:"DELETE",headers:{Prefer:"return=representation"}}
+      ));
+      return json({ok:true,taken:removed.length===1});
+    }
+    if (action === "jobs" || action === "delayed") {
       const body = await request.json().catch(() => ({})) as Record<string, unknown>;
       const triggerKey = cleanText(body.triggerKey, 200);
       if (request.method === "POST") {
+        if (triggerKey.startsWith("timedwake:")) return json({ok:false},410);
+        if (action === "delayed" ? !/^delay:[a-f0-9-]{36}$/.test(triggerKey) : triggerKey.startsWith("delay:")) return json({ok:false},400);
         const kind = cleanText(body.kind, 40);
         const executeAt = new Date(cleanText(body.executeAt, 60));
         if (!triggerKey || !ALLOWED_JOB_KINDS.has(kind) || Number.isNaN(executeAt.getTime())) {
@@ -628,7 +641,7 @@ Deno.serve(async (request: Request) => {
         if (plainJson.length > MAX_PAYLOAD_BYTES) return json({ ok: false, error: "快照过大。" }, 413);
         const config = await loadConfig();
         if (!config.payload_key) throw new Error("预约加密密钥初始化失败。");
-        await readJson(await rest(
+        if (action !== "delayed") await readJson(await rest(
           `push_jobs?user_id=eq.${OWNER_ID}&trigger_key=eq.${encodeURIComponent(triggerKey)}`,
           { method: "DELETE", headers: { Prefer: "return=representation" } },
         ));
@@ -721,7 +734,7 @@ Deno.serve(async (request: Request) => {
           await sql.unsafe(`select cron.schedule('ai-phone-personal-push-jobs-scan', '* * * * *', $CRON$
   update public.push_jobs
      set status = 'pending', updated_at = now()
-   where status = 'running' and updated_at < now() - interval '20 minutes';
+   where status = 'running' and trigger_key not like 'delay:%' and updated_at < now() - interval '20 minutes';
 
   select net.http_post(
     url     := '${supabaseUrl}/functions/v1/push-generate',

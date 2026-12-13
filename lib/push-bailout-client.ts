@@ -1,3 +1,4 @@
+import { occupied } from "./delayed-reply/state";
 // 离线推送·兜底预约（客户端侧）：
 // 追问排期时把「组装好的完整请求快照」预约到服务端；本地正常触发就撤销，
 // App 被杀则由服务端 cron 到点接管生成并推送。组装用的就是前台同一条
@@ -8,7 +9,7 @@ import { buildChatPromptMessages } from "./chat-engine";
 import { buildProviderRequest, toLlmRequestMessages, type LlmRequestPayload } from "./llm-provider-adapter";
 import { loadChatMessages, loadChatSessions, loadFollowUpSchedule, type ChatMessage, type ChatSession } from "./chat-storage";
 import { hasAccountPushSubscription, isWithinPushQuietHours, loadPushQuietHours, peekAccountPushSubscribed } from "./push-client";
-import { isPersonalPushCloudActive, pushJobsFetch } from "./personal-push-cloud";
+import { isPersonalPushCloudActive, pushJobsFetch, personalPushFetch } from "./personal-push-cloud";
 import {
     buildOfflineShortcutContinuation,
     maybeAppendShortcutCapability,
@@ -21,7 +22,6 @@ import {
     loadMenstrualConfig,
     loadMenstrualRecords,
 } from "./menstrual-storage";
-import { loadTimedWakeSchedules, type TimedWakeSchedule } from "./timed-wake-storage";
 import {
     IDLE_RECONNECT_MAX_CONSECUTIVE,
     loadIdleReconnectRules,
@@ -90,15 +90,6 @@ export type BailoutArmResult =
 function bailoutEnabled(): boolean {
     // 离线任务只写用户自己的个人云；单机自部署与账号站点使用同一链路。
     return typeof window !== "undefined" && isPersonalPushCloudActive();
-}
-
-function resolveTimedWakeElapsedMinutes(schedule: TimedWakeSchedule, history: ChatMessage[]): number {
-    if (schedule.source === "user") {
-        const lastUser = [...history].reverse().find(message => message.role === "user");
-        const lastUserAt = lastUser ? Date.parse(lastUser.createdAt) : schedule.createdAt;
-        return Math.max(1, Math.round((schedule.fireAt - lastUserAt) / 60000));
-    }
-    return Math.max(1, Math.round((schedule.fireAt - schedule.createdAt) / 60000));
 }
 
 /** 本地生成期间给兜底预约续命；返回停止函数。 */
@@ -334,7 +325,8 @@ async function postBailoutJob(input: {
     weixinBotId?: string;
     shortcutContinuation?: OfflineShortcutContinuation | null;
 }): Promise<boolean> {
-    const response = await pushJobsFetch({
+    const send = input.triggerKey.startsWith("delay:") ? (init:RequestInit)=>personalPushFetch("delayed",init) : pushJobsFetch;
+    const response = await send({
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -395,6 +387,7 @@ function buildQuietWindowMeta(): { startMin: number; endMin: number; tzOffsetMin
 /** 冷场重连兜底：按「用户最后一条消息 + 间隔」预约服务端触发；
  *  服务端触发一次后会自动排下一发（连发上限内），用户回复后客户端重挂新周期。 */
 export async function armIdleReconnectBailout(rule: IdleReconnectRule): Promise<BailoutArmResult> {
+    if(occupied(rule.sessionId))return {ok:false,reason:"等待回复中"};
     if (!bailoutEnabled()) return { ok: false, reason: "当前环境不支持服务端离线预约" };
     try {
         if (!(await hasAccountPushSubscription())) return { ok: false, reason: "当前账号没有可用的离线推送订阅" };
@@ -479,57 +472,6 @@ export async function armIdleReconnectBailout(rule: IdleReconnectRule): Promise<
     }
 }
 
-/** 定时唤醒（稍后主动联系）兜底：创建/刷新时把到点生成预约到服务端。
- *  "已过X分钟"的语境按预定触发时刻精确烤入。 */
-export async function armTimedWakeBailout(schedule: TimedWakeSchedule): Promise<BailoutArmResult> {
-    if (!bailoutEnabled()) return { ok: false, reason: "当前环境不支持服务端离线预约" };
-    try {
-        if (!(await hasAccountPushSubscription())) return { ok: false, reason: "当前账号没有可用的离线推送订阅" };
-        if (isWithinPushQuietHours(schedule.fireAt)) return { ok: false, reason: "触发时间落在推送安静时段内" };
-        const session = loadChatSessions().find(s => s.id === schedule.sessionId);
-        if (!session || session.isGroup || session.contactId !== schedule.characterId) return { ok: false, reason: "找不到对应的单聊会话" };
-        const history = loadChatMessages(session.id);
-        const elapsedMinutes = resolveTimedWakeElapsedMinutes(schedule, history);
-
-        const wakeTag = schedule.source === "user" ? "user_timed_wake" : "timed_wake";
-        const { llmMessages, character, config, preset, regexes, userIdentity } = await buildChatPromptMessages(
-            session,
-            history,
-            { appTags: ["chat", "text", wakeTag], timedWakeElapsedMinutes: elapsedMinutes, timedWakeIntent: schedule.intent },
-        );
-        maybeAppendCallInvite(llmMessages, schedule.characterId);
-        maybeAppendShortcutCapability(llmMessages, { continuationAvailable: true });
-        const weixinBotId = maybeAppendWeixinChannel(llmMessages, schedule.characterId);
-        const request = buildProviderRequest(config, preset, toLlmRequestMessages(llmMessages));
-        const shortcutContinuation = buildOfflineShortcutContinuation(llmMessages, messages => {
-            const req = buildProviderRequest(config, preset, toLlmRequestMessages(messages));
-            return { url: req.url, headers: req.headers, body: req.body, providerKind: req.providerKind };
-        }, config.enableImageRecognition === true);
-        const posted = await postBailoutJob({
-            triggerKey: `timedwake:${schedule.id}`,
-            kind: "timed_task",
-            executeAtMs: schedule.fireAt + 15_000,
-            request,
-            notifyTitle: character.name,
-            weixinBotId,
-            shortcutContinuation,
-            merge: {
-                sessionId: session.id,
-                prevCount: 0,
-                regexes,
-                characterName: character.name,
-                userName: userIdentity?.name ?? "用户",
-                appId: "chat",
-                appTags: ["chat", "text", wakeTag],
-                armAt: new Date(schedule.fireAt).toISOString(),
-            },
-        });
-        return posted ? { ok: true } : { ok: false, reason: "服务端预约接口没有确认成功" };
-    } catch (err) {
-        console.warn("[PushBailout] timed wake arm failed:", err);
-        return { ok: false, reason: err instanceof Error ? err.message : String(err) };
-    }
-}
 
 /** 经期关怀兜底：预测未来 7 天内的关怀日，为选中的角色各挂一单（每周期幂等）。 */
 export async function armPeriodCareBailouts(): Promise<void> {
@@ -607,9 +549,6 @@ export async function refreshScheduledBailouts(): Promise<void> {
     if (refreshingScheduled || !bailoutEnabled()) return;
     refreshingScheduled = true;
     try {
-        for (const schedule of loadTimedWakeSchedules()) {
-            await armTimedWakeBailout(schedule);
-        }
         for (const rule of loadIdleReconnectRules()) {
             await armIdleReconnectBailout(rule);
         }
@@ -641,4 +580,21 @@ export function cancelFollowUpBailout(sessionId: string, count?: number): void {
                 : { triggerPrefix: `followup:${sessionId}:` },
         ),
     }).catch(() => undefined);
+}
+
+// Upload only when the user opted into personal-cloud execution. Never send
+// a delayed job through the legacy site's shared push gateway.
+export async function armDelayed(id:string,due:number,reserve:(key:string)=>void) {
+    if(!bailoutEnabled() || isWithinPushQuietHours(due) || !(await hasAccountPushSubscription()))return;
+    const session=loadChatSessions().find(s=>s.id===id);
+    if(!session||session.isGroup)return;
+    const history=loadChatMessages(id).filter(m=>!m.isRetracted);
+    const {llmMessages,character,config,preset,regexes,userIdentity}=await buildChatPromptMessages(session,history,{appTags:["chat","text"]});
+    const request=buildProviderRequest(config,preset,toLlmRequestMessages(llmMessages));
+    const triggerKey="delay:"+crypto.randomUUID();
+    reserve(triggerKey);
+    const ok=await postBailoutJob({triggerKey,kind:"timed_task",executeAtMs:due+15000,request,
+        notifyTitle:character.name,merge:{sessionId:id,prevCount:0,regexes,characterName:character.name,
+          userName:userIdentity?.name??"用户",appId:"chat",appTags:["chat","text"]}});
+    if(!ok)throw Error("云端预约未确认，请检查个人云版本");
 }
