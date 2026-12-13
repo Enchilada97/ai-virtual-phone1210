@@ -23,6 +23,7 @@ Object.defineProperty(navigator, "locks", {
   },
 });
 const mocks = {
+  "../proactive/runtime": "export const cancelProactive=async()=>{}",
   "../account-client": 'export const loadActiveAccountId=()=>"local_user"',
   "../chat-storage": "export const loadChatMessages=()=>globalThis.messages",
   "../personal-push-cloud":
@@ -38,8 +39,8 @@ registerHooks({
         url: "data:text/javascript," + encodeURIComponent(mocks[s]),
       };
     if (
-      s.startsWith("./") &&
-      c.parentURL?.includes("/delayed-reply/") &&
+      s.startsWith(".") &&
+      (c.parentURL?.includes("/delayed-reply/")||c.parentURL?.includes("/proactive/")) &&
       !s.endsWith(".ts")
     )
       return next(s + ".ts", c);

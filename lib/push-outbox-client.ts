@@ -1,3 +1,4 @@
+import {delivered as proactiveDelivered} from "./proactive/runtime";
 import { controller } from "./delayed-reply/runtime";
 // 离线推送·回端合并：App 打开/回前台时拉取服务端生成的原始输出，
 // 用客户端同一条解析管线（输出正则 → parseAndSaveResponse）落进聊天记录。
@@ -228,9 +229,10 @@ export async function consumeServerOutbox(options?: { silent?: boolean; force?: 
                         { silent: options?.silent !== false, ...(shortcutMarker ? { shortcutMarker } : {}) },
                     );
                     if(entry.trigger_key?.startsWith("delay:")){
+                        await proactiveDelivered(sessionId,entry.trigger_key);
                         await controller(sessionId,async()=>{}).delivered(entry.trigger_key);
                     }
-                    if (hasVisible && newCount < 10) scheduleFollowUp(sessionId, newCount, stateValues);
+                    if (!(meta as {proactive?:boolean}).proactive && hasVisible && newCount < 10) scheduleFollowUp(sessionId, newCount, stateValues);
                     consumedIds.push(entry.id);
                     if (entry.trigger_key) handledTriggerKeys.add(entry.trigger_key);
                 } catch (err) {

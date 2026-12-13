@@ -1,3 +1,4 @@
+import {contactPrompt} from "./proactive/decision";
 import { occupied } from "./delayed-reply/state";
 // 离线推送·兜底预约（客户端侧）：
 // 追问排期时把「组装好的完整请求快照」预约到服务端；本地正常触发就撤销，
@@ -387,93 +388,9 @@ function buildQuietWindowMeta(): { startMin: number; endMin: number; tzOffsetMin
 /** 冷场重连兜底：按「用户最后一条消息 + 间隔」预约服务端触发；
  *  服务端触发一次后会自动排下一发（连发上限内），用户回复后客户端重挂新周期。 */
 export async function armIdleReconnectBailout(rule: IdleReconnectRule): Promise<BailoutArmResult> {
-    if(occupied(rule.sessionId))return {ok:false,reason:"等待回复中"};
-    if (!bailoutEnabled()) return { ok: false, reason: "当前环境不支持服务端离线预约" };
-    try {
-        if (!(await hasAccountPushSubscription())) return { ok: false, reason: "当前账号没有可用的离线推送订阅" };
-        const session = loadChatSessions().find(s => s.id === rule.sessionId);
-        if (!session || session.isGroup || session.contactId !== rule.characterId) return { ok: false, reason: "找不到对应的单聊会话" };
-        const history = loadChatMessages(session.id);
-        const lastUser = [...history].reverse().find(m => m.role === "user");
-        if (!lastUser) return { ok: false, reason: "这个会话还没有你的消息，无法计算沉默时间" };
-        const lastUserAt = new Date(lastUser.createdAt).getTime();
-
-        const effectiveConsecutive = rule.lastFiredAt && rule.lastFiredAt > lastUserAt ? rule.consecutiveCount : 0;
-        if (effectiveConsecutive >= IDLE_RECONNECT_MAX_CONSECUTIVE) {
-            // 不再挂新单，把该规则的存量排队任务清干净
-            await cancelBailoutPrefix(`idle:${rule.id}:`);
-            return { ok: false, reason: "已达到连续主动联系上限" };
-        }
-
-        const intervalMs = Math.max(1, rule.intervalMinutes) * 60_000;
-        const nextDueAt = Math.max(
-            lastUserAt + intervalMs,
-            rule.lastFiredAt ? rule.lastFiredAt + intervalMs : 0,
-            rule.suppressedUntil ?? 0,
-        );
-        const fireAt = Math.max(nextDueAt, Date.now() + 30_000);
-        if (isWithinPushQuietHours(fireAt)) {
-            // 首发落在安静时段就不挂（本地醒着时会择机触发），存量任务一并清掉
-            await cancelBailoutPrefix(`idle:${rule.id}:`);
-            return { ok: false, reason: "触发时间落在推送安静时段内" };
-        }
-
-        const elapsedMinutes = Math.max(1, Math.round((fireAt - lastUserAt) / 60000));
-        const { llmMessages, character, config, preset, regexes, userIdentity } = await buildChatPromptMessages(
-            session,
-            history,
-            { appTags: ["chat", "text", "idle_wake"], timedWakeElapsedMinutes: elapsedMinutes },
-        );
-        maybeAppendCallInvite(llmMessages, rule.characterId);
-        maybeAppendShortcutCapability(llmMessages, { continuationAvailable: true });
-        const weixinBotId = maybeAppendWeixinChannel(llmMessages, rule.characterId);
-        const request = buildProviderRequest(config, preset, toLlmRequestMessages(llmMessages));
-        const shortcutContinuation = buildOfflineShortcutContinuation(llmMessages, messages => {
-            const req = buildProviderRequest(config, preset, toLlmRequestMessages(messages));
-            return { url: req.url, headers: req.headers, body: req.body, providerKind: req.providerKind };
-        }, config.enableImageRecognition === true);
-        const remaining = IDLE_RECONNECT_MAX_CONSECUTIVE - effectiveConsecutive - 1;
-        // 先挂后清：POST 本身按同键先删后插（幂等覆盖），挂稳后再清理同前缀的其他旧键
-        //（旧连发序号、服务端续排的 "+" 后缀键）。之前是先清后挂，切后台/杀进程
-        // 发生在清理和重挂之间会把预约整个删空——服务端从此无单可执行。
-        const triggerKey = `idle:${rule.id}:${effectiveConsecutive}`;
-        const posted = await postBailoutJob({
-            triggerKey,
-            kind: "timed_task",
-            executeAtMs: fireAt + 15_000,
-            request,
-            notifyTitle: character.name,
-            weixinBotId,
-            shortcutContinuation,
-            merge: {
-                sessionId: session.id,
-                prevCount: 0,
-                regexes,
-                characterName: character.name,
-                userName: userIdentity?.name ?? "用户",
-                appId: "chat",
-                appTags: ["chat", "text", "idle_wake"],
-                armAt: new Date(fireAt).toISOString(),
-                idleReconnect: { ruleId: rule.id, firedAt: fireAt },
-                ...(remaining > 0 ? { idleRepeat: { intervalMs, remaining, quietWin: buildQuietWindowMeta() } } : {}),
-            },
-        });
-        if (!posted) return { ok: false, reason: "服务端预约接口没有确认成功" };
-        // 清理不阻塞结果：新单已挂稳；旧键偶尔清不掉，下次任一重挂时机会再清
-        void cancelBailoutPrefix(`idle:${rule.id}:`, triggerKey);
-        // 服务端是"生成完才插入下一轮续排任务"——上面的清理可能赶在插入前跑完，
-        // 旧链尾巴漏网就会和新链并存多发一轮。延迟再扫一次兜住这个竞态；
-        // 新链首发至少在 30 秒后才会生成续排任务，10 秒时点不会误伤。
-        window.setTimeout(() => void cancelBailoutPrefix(`idle:${rule.id}:`, triggerKey), 10_000);
-        return { ok: true };
-    } catch (err) {
-        console.warn("[PushBailout] idle reconnect arm failed:", err);
-        return { ok: false, reason: err instanceof Error ? err.message : String(err) };
-    }
+    return {ok:false,reason:"已并入主动联系引擎，请在私聊主动消息中开启"};
 }
 
-
-/** 经期关怀兜底：预测未来 7 天内的关怀日，为选中的角色各挂一单（每周期幂等）。 */
 export async function armPeriodCareBailouts(): Promise<void> {
     if (!bailoutEnabled()) return;
     try {
@@ -549,9 +466,7 @@ export async function refreshScheduledBailouts(): Promise<void> {
     if (refreshingScheduled || !bailoutEnabled()) return;
     refreshingScheduled = true;
     try {
-        for (const rule of loadIdleReconnectRules()) {
-            await armIdleReconnectBailout(rule);
-        }
+
         await armPeriodCareBailouts();
     } finally {
         refreshingScheduled = false;
@@ -597,4 +512,18 @@ export async function armDelayed(id:string,due:number,reserve:(key:string)=>void
         notifyTitle:character.name,merge:{sessionId:id,prevCount:0,regexes,characterName:character.name,
           userName:userIdentity?.name??"用户",appId:"chat",appTags:["chat","text"]}});
     if(!ok)throw Error("云端预约未确认，请检查个人云版本");
+}
+
+export async function armProactive(id:string,reason:string,reserve:(key:string)=>void){
+ if(!bailoutEnabled()||!(await hasAccountPushSubscription()))throw Error("需要启用个人云和推送订阅");
+ const session=loadChatSessions().find(s=>s.id===id);
+ if(!session||session.isGroup)throw Error("无单聊会话");
+ const history=loadChatMessages(id).filter(m=>!m.isRetracted);
+ const {llmMessages,character,config,preset,regexes,userIdentity}=await buildChatPromptMessages(session,history,{appTags:["chat","text"]});
+ llmMessages.unshift({role:"system",content:contactPrompt(reason)});
+ const request=buildProviderRequest(config,preset,toLlmRequestMessages(llmMessages));
+ const key="delay:"+crypto.randomUUID();reserve(key);
+ if(!await postBailoutJob({triggerKey:key,kind:"timed_task",executeAtMs:Date.now()+15000,request,notifyTitle:character.name,
+ merge:{sessionId:id,prevCount:0,regexes,characterName:character.name,userName:userIdentity?.name??"用户",appId:"chat",appTags:["chat","text"],proactive:true}}))
+ throw Error("主动消息云端预约未确认");
 }

@@ -629,7 +629,7 @@ Deno.serve(async (request: Request) => {
       const body = await request.json().catch(() => ({})) as Record<string, unknown>;
       const triggerKey = cleanText(body.triggerKey, 200);
       if (request.method === "POST") {
-        if (triggerKey.startsWith("timedwake:")) return json({ok:false},410);
+        if (triggerKey.startsWith("timedwake:") || triggerKey.startsWith("idle:")) return json({ok:false},410);
         if (action === "delayed" ? !/^delay:[a-f0-9-]{36}$/.test(triggerKey) : triggerKey.startsWith("delay:")) return json({ok:false},400);
         const kind = cleanText(body.kind, 40);
         const executeAt = new Date(cleanText(body.executeAt, 60));

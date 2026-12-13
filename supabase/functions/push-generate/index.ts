@@ -492,7 +492,7 @@ Deno.serve(async (req: Request) => {
     body: JSON.stringify({ status, result_note: note.slice(0, 300), updated_at: new Date().toISOString() }),
   }).catch(() => undefined);
 
-  if (job.trigger_key.startsWith("timedwake:")) {
+  if (job.trigger_key.startsWith("timedwake:") || job.trigger_key.startsWith("idle:")) {
     await finish("done","legacy schedule removed");
     return new Response("retired");
   }

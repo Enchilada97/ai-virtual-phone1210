@@ -1,3 +1,5 @@
+import {pollProactive} from "./proactive/runtime";
+import {config as proactiveConfig} from "./proactive/storage";
 import { controller, inRoom } from "./delayed-reply/runtime";
 import { occupied,pendingState,scope,read as readDelay } from "./delayed-reply/state";
 import { kvRemove } from "./kv-db";
@@ -125,6 +127,7 @@ export function startFollowUpService() {
     if (stopInterval) return; // already running
     kvRemove("ai_phone_timed_wake_schedules_v1");
     void cancelBailoutPrefix("timedwake:");
+    void cancelBailoutPrefix("idle:");
     console.log("[FollowUp] Service started, polling every", POLL_INTERVAL_MS, "ms");
     extendScheduledOutboxGrace();
     stopInterval = bgSetInterval(pollSchedules, POLL_INTERVAL_MS);
@@ -207,7 +210,7 @@ export function scheduleFollowUp(sessionId: string, count: number, stateValues?:
     void armFollowUpBailout(sessionId, count, delaySec, fireAt);
 }
 
-export async function requestBackgroundChatReply(sessionId: string, delayedBatch=false): Promise<{ ok: boolean; skipped?: string }> {
+export async function requestBackgroundChatReply(sessionId: string, delayedBatch=false, proactiveReason?:string): Promise<{ ok: boolean; skipped?: string }> {
     if (!delayedBatch && occupied(sessionId)) return {ok:false,skipped:"delayed"};
     if (backgroundReplyFiringSet.has(sessionId)) return { ok: false, skipped: "already_running" };
     const session = loadChatSessions().find(s => s.id === sessionId);
@@ -221,9 +224,14 @@ export async function requestBackgroundChatReply(sessionId: string, delayedBatch
         const rounds = await generateBackgroundCompletionRounds(
             session,
             latestMessages,
-            { delayedBatch, appTags: session.isGroup ? undefined : ["chat", "text"] },
+            { delayedBatch, proactiveReason, appTags: session.isGroup ? undefined : ["chat", "text"] },
         );
         if (isBackgroundGenerationCancelled(session.id)) return { ok: false, skipped: "cancelled" };
+        if(proactiveReason){
+            const current=loadChatMessages(session.id).filter(m=>m.role==="user").at(-1)?.id;
+            const anchor=latestMessages.filter(m=>m.role==="user").at(-1)?.id;
+            if(current!==anchor)return {ok:true,skipped:"new_user_message"};
+        }
         const { hasVisible, stateValues } = await saveBackgroundCompletionRounds(
             rounds,
             session.id,
@@ -231,7 +239,7 @@ export async function requestBackgroundChatReply(sessionId: string, delayedBatch
             undefined,
             latestMessages,
         );
-        if (hasVisible) scheduleFollowUp(session.id, 0, stateValues);
+        if (hasVisible && !proactiveReason) scheduleFollowUp(session.id, 0, stateValues);
         window.dispatchEvent(new CustomEvent("followup-fired", { detail: { sessionId: session.id } }));
         return { ok: true };
     } catch (error: any) {
@@ -257,7 +265,7 @@ export function cancelFollowUp(sessionId: string) {
     // 用户发了消息：冷场重连计数清零，按新周期重挂服务端预约
     const idleRule = resetIdleReconnectForSession(sessionId);
     if (idleRule && readDelay(scope(sessionId).key+":max")) void cancelBailoutPrefix(`idle:${idleRule.id}:`);
-    else if (idleRule) void armIdleReconnectBailout({ ...idleRule, consecutiveCount: 0 });
+
     // If an API call is already in-flight, mark it for cancellation
     if (firingSet.has(sessionId)) {
         cancelledWhileFiring.add(sessionId);
@@ -387,7 +395,8 @@ function pollSchedules() {
             fireFollowUp(sched); // intentionally not awaited — fire & forget
         }
         pollMenstrualPeriodCare(now);
-        pollIdleReconnect(now);
+        void pollProactive(now,async(id,reason)=>(await requestBackgroundChatReply(id,true,reason)).ok,
+            id=>isBackgroundReplyGenerating(id)||firingSet.has(id));
     } catch (e) {
         console.error("[FollowUp] pollSchedules error:", e);
     }
@@ -547,96 +556,6 @@ async function fireFollowUp(sched: { sessionId: string; count: number; delaySec?
 const idleReconnectFiringSet = new Set<string>();
 let lastIdleReconnectPollAt = 0;
 const IDLE_RECONNECT_POLL_INTERVAL_MS = 60_000;
-
-function pollIdleReconnect(now: number) {
-    if (now - lastIdleReconnectPollAt < IDLE_RECONNECT_POLL_INTERVAL_MS) return;
-    lastIdleReconnectPollAt = now;
-
-    for (const rule of loadIdleReconnectRules()) {
-        if (occupied(rule.sessionId)||idleReconnectFiringSet.has(rule.id)) continue;
-        if (firingSet.has(rule.sessionId)) continue;
-        // 追问链正在管这个会话时不叠加打扰
-        if (loadAllFollowUpSchedules().some(sched => sched.sessionId === rule.sessionId)) continue;
-
-        const messages = loadChatMessages(rule.sessionId);
-        const lastUser = [...messages].reverse().find(m => m.role === "user");
-        if (!lastUser) continue;
-        const lastUserAt = new Date(lastUser.createdAt).getTime();
-
-        const effectiveConsecutive = rule.lastFiredAt && rule.lastFiredAt > lastUserAt ? rule.consecutiveCount : 0;
-        if (effectiveConsecutive >= IDLE_RECONNECT_MAX_CONSECUTIVE) continue;
-
-        const intervalMs = Math.max(1, rule.intervalMinutes) * 60_000;
-        const nextDueAt = Math.max(
-            lastUserAt + intervalMs,
-            rule.lastFiredAt ? rule.lastFiredAt + intervalMs : 0,
-            rule.suppressedUntil ?? 0,
-        );
-        if (now < nextDueAt) continue;
-        if (now < scheduledOutboxGraceUntil) continue;
-        if (isWithinPushQuietHours(now)) continue; // 安静时段本地也不打扰，出时段后自然触发
-
-        console.log(`[IdleReconnect] Firing for session=${rule.sessionId}, idle=${Math.round((now - lastUserAt) / 60000)}min`);
-        void fireIdleReconnect(rule, lastUserAt);
-    }
-}
-
-async function fireIdleReconnect(rule: IdleReconnectRule, lastUserAt: number) {
-    idleReconnectFiringSet.add(rule.id);
-    try {
-        const session = loadChatSessions().find(s => s.id === rule.sessionId);
-        if (!session || session.isGroup || session.contactId !== rule.characterId) return;
-
-        // 本地接手当前这次生成，先撤销服务端同规则排队任务；生成成功后才记连发次数。
-        void cancelBailoutPrefix(`idle:${rule.id}:`);
-
-        const latestMessages = loadChatMessages(session.id);
-        const elapsedMinutes = Math.max(1, Math.round((Date.now() - lastUserAt) / 60000));
-
-        backgroundGeneratingSessions.add(session.id);
-        window.dispatchEvent(new CustomEvent("followup-started", { detail: { sessionId: session.id } }));
-
-        const rounds = await generateBackgroundCompletionRounds(
-            session,
-            latestMessages,
-            {
-                appTags: ["chat", "text", "idle_wake"],
-                timedWakeElapsedMinutes: elapsedMinutes,
-            },
-        );
-
-        if (isBackgroundGenerationCancelled(session.id)) {
-            const intervalMs = Math.max(1, rule.intervalMinutes) * 60_000;
-            const suppressed = suppressIdleReconnectUntil(rule.id, Date.now() + intervalMs);
-            if (suppressed) void armIdleReconnectBailout(suppressed);
-            window.dispatchEvent(new CustomEvent("followup-fired", { detail: { sessionId: session.id } }));
-            return;
-        }
-
-        const { hasVisible, stateValues } = await saveBackgroundCompletionRounds(
-            rounds,
-            session.id,
-            0,
-            undefined,
-            latestMessages,
-        );
-        markIdleReconnectFired(rule.id, Date.now());
-        if (hasVisible) scheduleFollowUp(session.id, 0, stateValues);
-        window.dispatchEvent(new CustomEvent("followup-fired", { detail: { sessionId: session.id } }));
-
-        // 下一发（连发上限内）重新挂到服务端
-        const refreshed = loadIdleReconnectRules().find(item => item.id === rule.id);
-        if (refreshed) void armIdleReconnectBailout(refreshed);
-    } catch (error: unknown) {
-        console.error("[IdleReconnect] Error:", error);
-        window.dispatchEvent(new CustomEvent("followup-fired", { detail: { sessionId: rule.sessionId } }));
-    } finally {
-        backgroundGeneratingSessions.delete(rule.sessionId);
-        cancelledBackgroundSessions.delete(rule.sessionId);
-        idleReconnectFiringSet.delete(rule.id);
-    }
-}
-
 
 async function fireMenstrualPeriodCare(input: {
     sessionId: string;

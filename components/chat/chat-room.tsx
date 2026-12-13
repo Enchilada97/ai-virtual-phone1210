@@ -1,4 +1,6 @@
 "use client";
+import {ProactiveSettings} from "./proactive-settings";
+import {cancelProactive} from "@/lib/proactive/runtime";
 import { useDelayedReply } from "./delayed-reply";
 
 import { forwardRef, Fragment, memo, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from "react";
@@ -3554,6 +3556,7 @@ export function ChatRoom({ session, onBack, onDeleted }: ChatRoomProps) {
     };
 
     const triggerAIResponse = async (delayedBatch = false) => {
+        try { await cancelProactive(session.id); } catch(error){showChatToast(String(error));return;}
         if (isGeneratingRef.current) {
             if (activeGenerationRuns.has(session.id)) return;
             // 上一轮被外部取消/顶替后收尾提前返回过，标记已是陈旧状态：复位后继续本次请求
@@ -3965,6 +3968,7 @@ export function ChatRoom({ session, onBack, onDeleted }: ChatRoomProps) {
         setQuotingMessage(null);
 
         const commitSendText = (currentText: string) => {
+            void cancelProactive(session.id).catch(error=>showChatToast(String(error)));
             // 掷骰子：整条消息就是骰子图标时，发骰子气泡（内容仅图标），
             // 点数由系统旁白公布——避免结果挂在 user 消息上被角色模仿格式
             const diceOnly = !isQuoting && isDiceOnlyMessage(currentText);
@@ -6218,6 +6222,7 @@ export function ChatRoom({ session, onBack, onDeleted }: ChatRoomProps) {
                 </div>
             )}
             {!isMultiSelectMode && delayed.panel}
+            {!isMultiSelectMode && !offlineMode && !session.isGroup && <ProactiveSettings id={session.id}/>}
             {!isMultiSelectMode && (offlineMode ? (
                 <OfflineTextInputBar
                     key={session.id}

@@ -1,3 +1,6 @@
+import {config as proactiveConfig} from "./proactive/storage";
+import {intentPrompt, contactPrompt,parseIntent} from "./proactive/decision";
+import {state as proactiveState,save as saveProactive} from "./proactive/storage";
 import { behaviorPrompt } from "./delayed-reply/behavior";
 import { acceptBehavior } from "./delayed-reply/state";
 // lib/chat-engine.ts
@@ -353,6 +356,7 @@ type ChatPromptBuildOptions = {
     followUpDelay?: number;
     timedWakeElapsedMinutes?: number;
     delayedBatch?: boolean;
+    proactiveReason?: string;
     periodCareContext?: string;
     appId?: string;
     appTags?: string[];
@@ -2237,7 +2241,7 @@ async function generateNativeChatCompletion(
         throwIfAborted(options?.signal);
 
         // 线上思维链标签解析：开启时从正文提取 <tag> 思维链（覆盖原生），并剥离标签后再做后续解析
-        let displayContent = options?.delayedBatch ? acceptBehavior(session.id,result.content) : result.content;
+        let displayContent = acceptBehavior(session.id,result.content);
         if (onlineThinkingEnabled) {
             const tagThinking = extractThinkingTag(displayContent, onlineThinkingTag);
             if (tagThinking) callbacks?.onReasoning?.(tagThinking);
@@ -2247,7 +2251,7 @@ async function generateNativeChatCompletion(
         displayContent = stripPresetTexts(displayContent, preset);
 
         const { cleanText: afterActionStrip, actions } = parseActionTags(displayContent);
-        if (actions.length > 0) {
+        if (!options?.proactiveReason && actions.length > 0) {
             throwIfAborted(options?.signal);
             dispatchActions(actions, actionContext).catch(err => console.warn("[ChatEngine] Action dispatch failed:", err));
         }
@@ -2562,9 +2566,15 @@ async function generateChatCompletionCore(
     callbacks: ChatCompletionCallbacks | undefined,
     bailoutRef: ReplyBailoutRef,
 ): Promise<ChatCompletionResult> {
-    const { llmMessages, character, config, preset, regexes, userIdentity, toolsEnabled } = await buildChatPromptMessages(session, history, options);
+    const { llmMessages, character, config, preset, regexes, userIdentity, toolsEnabled: builtTools } = await buildChatPromptMessages(session, history, options);
+    const toolsEnabled=options?.proactiveReason?false:builtTools;
     const requestAppTags = mergeAppTags(options?.appTags, options?.promptProfile?.appTags, options?.appId ?? "chat");
 
+    if (!session.isGroup && proactiveConfig(session.id).enabled) {
+        llmMessages.unshift({role:"system",content:intentPrompt});
+        callbacks={...callbacks,onStreamDelta:undefined};
+    }
+    if(options?.proactiveReason)llmMessages.unshift({role:"system",content:contactPrompt(options.proactiveReason)});
     if (options?.delayedBatch) {
         llmMessages.unshift({role:"system", content:behaviorPrompt});
         // Keep the optional metadata out of partial previews.
@@ -2693,12 +2703,12 @@ async function generateChatCompletionCore(
             filteredOutput = stripOnlineThinkingTag(filteredOutput, onlineThinking.tag);
         }
         // 剔除预设配置的文本片段（<思考结束> 等残留标签），不进入消息/提示词
-        if (options?.delayedBatch) filteredOutput = acceptBehavior(session.id,filteredOutput);
+        filteredOutput = acceptBehavior(session.id,filteredOutput);
         filteredOutput = stripPresetTexts(filteredOutput, preset);
 
         // Parse actions (朋友圈 etc) — strip from display text but keep tool tags
         const { cleanText: afterActionStrip, actions } = parseActionTags(filteredOutput);
-        if (actions.length > 0) {
+        if (!options?.proactiveReason && actions.length > 0) {
             throwIfAborted(options?.signal);
             dispatchActions(actions, actionContext).catch(err => console.warn("[ChatEngine] Action dispatch failed:", err));
         }
@@ -2906,7 +2916,7 @@ async function generateChatCompletionCore(
                         finalOutput = stripOnlineThinkingTag(finalOutput, onlineThinking.tag);
                     }
                     // 剔除预设配置的文本片段（<思考结束> 等残留标签）
-                    if(options?.delayedBatch) finalOutput = acceptBehavior(session.id,finalOutput);
+                    finalOutput = acceptBehavior(session.id,finalOutput);
                     finalOutput = stripPresetTexts(finalOutput, preset);
                     await callbacks?.onTextPart?.(finalOutput);
                     parts.push({ text: finalOutput });

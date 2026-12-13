@@ -418,8 +418,8 @@ export function UserProfilePanel({ onClose, className }: UserProfilePanelProps) 
                         <button className="flex items-center gap-3 py-3.5 w-full" onClick={() => { window.dispatchEvent(new CustomEvent("chat-hide-tabbar", { detail: true })); setShowPushSettings(true); }}>
                             <Satellite size={18} className="text-[var(--c-icon)] opacity-70" strokeWidth={1.25}/>
                             <div className="flex flex-col flex-1 text-left gap-0.5">
-                                <span className="ts-14 font-semibold text-[var(--c-text-title)]">离线推送与冷场重连</span>
-                                <span className="ts-11 text-[var(--c-text)] opacity-70">关掉后台也能收到推送、安静时段、冷场重连</span>
+                                <span className="ts-14 font-semibold text-[var(--c-text-title)]">离线推送与自主联系</span>
+                                <span className="ts-11 text-[var(--c-text)] opacity-70">关掉后台也能收到推送、安静时段、自主联系</span>
                             </div>
                             <ChevronRight size={16} className="text-[var(--c-icon)] opacity-50" />
                         </button>
@@ -1260,6 +1260,7 @@ function OfflinePushSettingsPage({ onBack }: { onBack: () => void }) {
     const UNIT_LABEL = { minute: "分钟", hour: "小时", day: "天" } as const;
 
     const handleCreateIdleRule = async () => {
+        setTmHint("旧冷场重连已停用，请打开角色私聊底部的「主动联系」设置。"); return;
         if (tmBusy) return;
         if (!tmCharId) { setTmHint("请选择角色。"); return; }
         const amount = Number(tmIdleValue);
@@ -1407,83 +1408,10 @@ function OfflinePushSettingsPage({ onBack }: { onBack: () => void }) {
                         </p>
                     </>
                 )}
-                <p className="menu-group-desc mx-2">冷场重连</p>
-                <div className="menu-group">
-                    <div className="menu-item">
-                        <ProfileSettingsIcon icon={User} color={BINDING_ACCENTS.identity} />
-                        <div className="menu-label-group">
-                            <span className="menu-label">角色</span>
-                        </div>
-                        <div className="menu-right">
-                            <select
-                                className="text-right border-none outline-none ts-13 text-[var(--c-text)] bg-transparent"
-                                value={tmCharId}
-                                onChange={e => setTmCharId(e.target.value)}
-                            >
-                                <option value="">选择角色...</option>
-                                {loadCharacters().map(character => (
-                                    <option key={character.id} value={character.id}>{character.name}</option>
-                                ))}
-                            </select>
-                        </div>
-                    </div>
-                        <div className="menu-item">
-                            <ProfileSettingsIcon icon={Clock} color={BINDING_ACCENTS.voice} />
-                            <div className="menu-label-group">
-                                <span className="menu-label">沉默超过</span>
-                            </div>
-                            <div className="menu-right flex items-center gap-1 ts-13">
-                                <input
-                                    type="number"
-                                    min={1}
-                                    className="w-[64px] text-right border-none outline-none ts-13 text-[var(--c-text)] bg-transparent"
-                                    value={tmIdleValue}
-                                    onChange={e => setTmIdleValue(e.target.value)}
-                                />
-                                <select
-                                    className="border-none outline-none ts-13 text-[var(--c-text)] bg-transparent"
-                                    value={tmIdleUnit}
-                                    onChange={e => setTmIdleUnit(e.target.value as "minute" | "hour" | "day")}
-                                >
-                                    <option value="minute">分钟</option>
-                                    <option value="hour">小时</option>
-                                    <option value="day">天</option>
-                                </select>
-                            </div>
-                        </div>
-                    <div className="menu-item" style={{ alignItems: "stretch", flexDirection: "column", gap: 8 }}>
-                        <button className="ui-btn ui-btn-soft-action w-full" onClick={handleCreateIdleRule} disabled={tmBusy}>
-                            {tmBusy ? "创建中..." : "创建"}
-                        </button>
-                    </div>
-                </div>
                 <p className="menu-group-desc mx-2">
-                    {tmHint ||
-                        `你长时间不发消息时 TA 会主动来找你；不回复最多连发 ${IDLE_RECONNECT_MAX_CONSECUTIVE} 次，回复后重新开始计。每个角色一条规则。`}
+                    旧冷场重连已停用。请打开具体角色的私聊，使用输入框上方「主动联系」设置；
+                    角色日程、联系动机和请求预算由新引擎统一管理。
                 </p>
-
-                {(idleRules.length > 0) && (
-                    <>
-                        <p className="menu-group-desc mx-2">已排期</p>
-                        <div className="menu-group">
-                            {idleRules.map(rule => {
-                                const charName = loadCharacters().find(c => c.id === rule.characterId)?.name ?? "未知角色";
-                                const hours = Math.floor(rule.intervalMinutes / 60);
-                                const minutes = rule.intervalMinutes % 60;
-                                const intervalLabel = `${hours ? `${hours}小时` : ""}${minutes ? `${minutes}分钟` : hours ? "" : "0分钟"}`;
-                                return (
-                                    <div key={rule.id} className="menu-item">
-                                        <div className="menu-label-group" style={{ minWidth: 0, flex: 1 }}>
-                                            <span className="menu-label">{charName} · 沉默超过 {intervalLabel}（连发 {rule.consecutiveCount}/{IDLE_RECONNECT_MAX_CONSECUTIVE}）</span>
-                                            <span className="menu-desc" style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>长时间没消息时主动来找你</span>
-                                        </div>
-                                        <button className="ui-btn ui-btn-outline py-1 px-3 ts-12" style={{ whiteSpace: "nowrap", color: "var(--c-danger)" }} onClick={() => handleDeleteIdleRule(rule)}>删除</button>
-                                    </div>
-                                );
-                            })}
-                        </div>
-                    </>
-                )}
             </div>
         </PageShell>
       </>

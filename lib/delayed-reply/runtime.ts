@@ -1,3 +1,4 @@
+import {cancelProactive} from "../proactive/runtime";
 import { browserQueue, type Context, type Batch } from "./core";
 import { scope, pendingState } from "./state";
 import { loadChatMessages } from "../chat-storage";
@@ -75,8 +76,9 @@ export function controller(id: string, send: () => Promise<void>) {
         const rest = await tasks.prune(ids);
         if (rest) await arm(rest);
       }),
-    add: (messageId: string, c: Context, manual: boolean) =>
-      locked(async () => {
+    add: async (messageId: string, c: Context, manual: boolean) => {
+      await cancelProactive(id);
+      return locked(async () => {
         const s = pendingState(id);
         if (s?.uncertain || s?.running) throw Error("上次请求结果尚未确认");
         if (s?.closed.includes(messageId)) return;
@@ -90,7 +92,8 @@ export function controller(id: string, send: () => Promise<void>) {
         window.dispatchEvent(new Event(changed));
         if (manual) return execute(b, true);
         await arm(b);
-      }),
+      });
+    } ,
     fire: (version: number, manual = false) =>
       locked(async () => {
         const b = pendingState(id)?.pending;
