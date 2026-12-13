@@ -6,7 +6,6 @@
 import { deleteChatSession } from "./chat-storage";
 import { clearChatOfflineTurns } from "./chat-offline-storage";
 import { cancelBackgroundGeneration, cancelFollowUp } from "./follow-up-service";
-import { clearTimedWakeSchedule } from "./timed-wake-storage";
 import { saveStatusRegionConfig } from "./chat-status-region";
 import { setSessionKeyboardAutoSendDebounce, setSessionKeyboardAutoSendEnabled } from "./keyboard-auto-send-config";
 import { PENDING_REPLY_PREFIX } from "./friend-request-engine";
@@ -21,7 +20,6 @@ export function removeChatSessionCompletely(sessionId: string): void {
     // 先掐掉可能还在往会话里写消息的后台任务
     cancelBackgroundGeneration(sessionId);
     cancelFollowUp(sessionId);
-    clearTimedWakeSchedule(sessionId);
 
     // 会话本体 + 线上消息 + 线下记录
     deleteChatSession(sessionId);
