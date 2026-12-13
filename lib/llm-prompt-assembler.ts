@@ -58,7 +58,6 @@ export interface AssemblerInput {
     followUpCount?: number;
     followUpDelay?: number;
     timedWakeElapsedMinutes?: number;
-    timedWakeIntent?: string;
     periodCareContext?: string;
     scheduleSummary?: string;
     currentSchedule?: string;
@@ -616,7 +615,6 @@ export function assemblePromptPayload(input: AssemblerInput): LLMMessage[] {
         : [appId, ...(followUpCount > 0 ? ["followup"] : [])];
     const followUpDelay = input.followUpDelay ?? 0;
     const timedWakeElapsedMinutes = input.timedWakeElapsedMinutes ?? 0;
-    const timedWakeIntent = input.timedWakeIntent ?? "";
     const periodCareContext = input.periodCareContext ?? "";
     const resolvedUserName = userIdentity?.name || userName;
     const blocks: PromptBlock[] = [];
@@ -662,7 +660,6 @@ export function assemblePromptPayload(input: AssemblerInput): LLMMessage[] {
         engine.followUpCount = followUpCount;
         engine.followUpDelay = followUpDelay;
         engine.timedWakeElapsedMinutes = String(timedWakeElapsedMinutes);
-        engine.timedWakeIntent = timedWakeIntent;
         engine.periodCareContext = periodCareContext;
         engine.customStickerNames = input.customStickerNames ?? "";
         engine.customStickerExample = input.customStickerExample ?? "";

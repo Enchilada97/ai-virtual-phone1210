@@ -294,6 +294,7 @@ alter table public.push_server_config enable row level security;
 alter table public.ai_phone_cloud_meta enable row level security;
 alter table public.push_subscriptions enable row level security;
 alter table public.push_jobs enable row level security;
+delete from public.push_jobs where (trigger_key like 'timedwake:%' or trigger_key like 'idle:%') and status='pending';
 alter table public.push_outbox enable row level security;
 alter table public.push_shortcut_commands enable row level security;
 alter table public.push_bridge_config enable row level security;
@@ -338,7 +339,7 @@ select cron.unschedule(jobid)
 select cron.schedule('ai-phone-personal-push-jobs-scan', '* * * * *', $CRON$
   update public.push_jobs
      set status = 'pending', updated_at = now()
-   where status = 'running' and updated_at < now() - interval '20 minutes';
+   where status = 'running' and trigger_key not like 'delay:%' and trigger_key not like 'auto:%' and updated_at < now() - interval '20 minutes';
 
   select net.http_post(
     url     := 'https://__PROJECT_REF__.supabase.co/functions/v1/push-generate',
@@ -383,3 +384,52 @@ select cron.unschedule(jobid)
 select cron.schedule('ai-phone-personal-push-cron-cleanup', '0 3 * * *', $CRON$
   delete from cron.job_run_details where end_time < now() - interval '3 days';
 $CRON$);
+
+
+-- Autonomous contacts: server-authoritative per-project/per-session daily budgets.
+create table if not exists public.push_autonomy_budget (
+  owner text not null, day date not null, session text not null,
+  used integer not null default 0,
+  primary key(owner,day,session)
+);
+alter table public.push_autonomy_budget enable row level security;
+revoke all on public.push_autonomy_budget from anon,authenticated;
+create or replace function public.reserve_autonomy_budget(p_owner text,p_session text,p_limit integer)
+returns boolean language plpgsql security definer set search_path=public as $$
+declare d date := (now() at time zone 'UTC')::date; n integer; total integer;
+begin
+  perform pg_advisory_xact_lock(hashtextextended('autonomy:'||p_owner,0));
+  select coalesce(sum(used),0) into total from public.push_autonomy_budget where owner=p_owner and day=d;
+  if total>=20 then return false; end if;
+  insert into public.push_autonomy_budget(owner,day,session,used)
+    values(p_owner,d,p_session,0) on conflict do nothing;
+  select used into n from public.push_autonomy_budget
+    where owner=p_owner and day=d and session=p_session for update;
+  if n>=greatest(1,least(20,p_limit)) then return false; end if;
+  update public.push_autonomy_budget set used=used+1 where owner=p_owner and day=d and session=p_session;
+  delete from public.push_autonomy_budget where day<d-7;
+  return true;
+end $$;
+revoke all on function public.reserve_autonomy_budget(text,text,integer) from public,anon,authenticated;
+grant execute on function public.reserve_autonomy_budget(text,text,integer) to service_role;
+
+create or replace function public.cancel_autonomy_job(p_owner text,p_key text)
+returns boolean language plpgsql security definer set search_path=public as $$
+declare r public.push_jobs%rowtype;
+begin
+  select * into r from public.push_jobs where user_id=p_owner and trigger_key=p_key for update;
+  if not found then return true; end if;
+  if r.status='running' or r.result_note='autonomy_cancel_running' then
+    update public.push_jobs set status='cancelled',result_note='autonomy_cancel_running',updated_at=now() where id=r.id;
+    return false; -- no duplicate local request until in-flight worker settles
+  end if;
+  update public.push_jobs set status='cancelled',updated_at=now() where id=r.id;
+  return true;
+end $$;
+revoke all on function public.cancel_autonomy_job(text,text) from public,anon,authenticated;
+grant execute on function public.cancel_autonomy_job(text,text) to service_role;
+
+alter table public.push_jobs add column if not exists autonomy_session text;
+create unique index if not exists push_jobs_one_autonomy_per_session
+  on public.push_jobs(user_id,autonomy_session)
+  where autonomy_session is not null and status in ('pending','running');

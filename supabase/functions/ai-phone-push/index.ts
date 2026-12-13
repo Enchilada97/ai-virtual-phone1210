@@ -614,21 +614,58 @@ Deno.serve(async (request: Request) => {
       }
     }
 
-    if (action === "jobs") {
+    if ((action === "delayed" || action === "autonomy") && request.method === "DELETE") {
+      const body = await request.json() as {triggerKey?: string;sessionId?:string};
+      if(action==="autonomy" && !body.triggerKey && typeof body.sessionId==="string" && body.sessionId.length<=120){
+        const rows=await readJson<{trigger_key:string}[]>(await rest(
+          `push_jobs?user_id=eq.${OWNER_ID}&autonomy_session=eq.${encodeURIComponent(body.sessionId)}&or=(status.in.(pending,running),result_note.eq.autonomy_cancel_running)&select=trigger_key&limit=10`));
+        let taken=true;
+        for(const row of rows){
+          const r=await rest("rpc/cancel_autonomy_job",{method:"POST",body:JSON.stringify({p_owner:OWNER_ID,p_key:row.trigger_key})});
+          if(!r.ok || await r.json()!==true)taken=false;
+        }
+        return json({ok:true,taken});
+      }
+      const key = cleanText(body.triggerKey, 200);
+      if (!(action === "autonomy" ? /^auto:[a-f0-9-]{36}$/ : /^delay:[a-f0-9-]{36}$/).test(key)) return json({ok:false},400);
+      if(action==="autonomy"){
+        const r=await rest("rpc/cancel_autonomy_job",{method:"POST",body:JSON.stringify({p_owner:OWNER_ID,p_key:key})});
+        if(!r.ok)return json({ok:false,error:"需重新部署个人云数据库"},503);
+        return json({ok:true,taken:await r.json()===true});
+      }
+      // Same pending row as the generator's conditional PATCH. Only one can win.
+      const removed = await readJson<{id:string}[]>(await rest(
+        `push_jobs?user_id=eq.${OWNER_ID}&trigger_key=eq.${encodeURIComponent(key)}&status=eq.pending&select=id`,
+        {method:"DELETE",headers:{Prefer:"return=representation"}}
+      ));
+      return json({ok:true,taken:removed.length===1});
+    }
+    if (action === "jobs" || action === "delayed" || action === "autonomy") {
       const body = await request.json().catch(() => ({})) as Record<string, unknown>;
       const triggerKey = cleanText(body.triggerKey, 200);
       if (request.method === "POST") {
+        if (triggerKey.startsWith("timedwake:") || triggerKey.startsWith("idle:")) return json({ok:false},410);
+        if (action === "autonomy" ? !/^auto:[a-f0-9-]{36}$/.test(triggerKey) : action === "delayed" ? !/^delay:[a-f0-9-]{36}$/.test(triggerKey) : /^(delay|auto):/.test(triggerKey)) return json({ok:false},400);
         const kind = cleanText(body.kind, 40);
         const executeAt = new Date(cleanText(body.executeAt, 60));
         if (!triggerKey || !ALLOWED_JOB_KINDS.has(kind) || Number.isNaN(executeAt.getTime())) {
           return json({ ok: false, error: "预约参数不完整。" }, 400);
         }
         if (!body.payload || typeof body.payload !== "object") return json({ ok: false, error: "缺少 payload。" }, 400);
+        const autonomy = (body.payload as {autonomy?:{version?:number;session?:string;expires?:number}}).autonomy;
+        if(action==="autonomy"){
+          if(!autonomy||autonomy.version!==1||typeof autonomy.session!=="string"||autonomy.session.length>120||
+             !Number.isFinite(autonomy.expires)||Number(autonomy.expires)>Date.now()+86460000||Number(autonomy.expires)<=Date.now())
+             return json({ok:false,error:"自主生活快照参数无效"},400);
+          const blocked=await readJson<unknown[]>(await rest(
+            `push_jobs?user_id=eq.${OWNER_ID}&autonomy_session=eq.${encodeURIComponent(autonomy.session)}&result_note=eq.autonomy_cancel_running&select=id`));
+          if(blocked.length)return json({ok:false,error:"旧请求仍未确认"},409);
+        }
         const plainJson = JSON.stringify(body.payload);
         if (plainJson.length > MAX_PAYLOAD_BYTES) return json({ ok: false, error: "快照过大。" }, 413);
         const config = await loadConfig();
         if (!config.payload_key) throw new Error("预约加密密钥初始化失败。");
-        await readJson(await rest(
+        if (action !== "delayed" && action !== "autonomy") await readJson(await rest(
           `push_jobs?user_id=eq.${OWNER_ID}&trigger_key=eq.${encodeURIComponent(triggerKey)}`,
           { method: "DELETE", headers: { Prefer: "return=representation" } },
         ));
@@ -639,6 +676,7 @@ Deno.serve(async (request: Request) => {
             id: `job_${crypto.randomUUID()}`,
             user_id: OWNER_ID,
             trigger_key: triggerKey,
+            ...(action==="autonomy"?{autonomy_session:autonomy!.session}:{}),
             kind,
             execute_at: executeAt.toISOString(),
             status: "pending",
@@ -662,6 +700,7 @@ Deno.serve(async (request: Request) => {
       }
       if (request.method === "DELETE") {
         const triggerPrefix = cleanText(body.triggerPrefix, 200);
+        if(triggerKey.startsWith("auto:")||triggerPrefix.startsWith("auto"))return json({ok:false},400);
         const excludeKey = cleanText(body.excludeKey, 200);
         if (!triggerKey && !triggerPrefix) return json({ ok: false, error: "缺少预约键。" }, 400);
         const keyFilter = triggerKey
@@ -721,7 +760,7 @@ Deno.serve(async (request: Request) => {
           await sql.unsafe(`select cron.schedule('ai-phone-personal-push-jobs-scan', '* * * * *', $CRON$
   update public.push_jobs
      set status = 'pending', updated_at = now()
-   where status = 'running' and updated_at < now() - interval '20 minutes';
+   where status = 'running' and trigger_key not like 'delay:%' and trigger_key not like 'auto:%' and updated_at < now() - interval '20 minutes';
 
   select net.http_post(
     url     := '${supabaseUrl}/functions/v1/push-generate',

@@ -23,7 +23,7 @@ import {
 } from "./tool-storage";
 import { executeCustomAppToolCall } from "./custom-app-tool-runtime";
 import { characterWorkspace, agentComputerRequest, isAgentComputerConfigured } from "./agent-computer";
-import { AGENT_COMPUTER_CAPABILITY_ID, CALENDAR_MANAGEMENT_CAPABILITY_ID, LOCAL_DATA_LIBRARY_CAPABILITY_ID, MEMORY_WRITE_CAPABILITY_ID, MUSIC_CONTROL_CAPABILITY_ID, NOTE_WALL_CAPABILITY_ID, REALITY_BRIDGE_CAPABILITY_ID, SEND_FILE_CAPABILITY_ID, TIMED_WAKE_CAPABILITY_ID, TOOLBOX_MANAGEMENT_CAPABILITY_ID, getInternalCapability } from "./internal-capability-storage";
+import { AGENT_COMPUTER_CAPABILITY_ID, CALENDAR_MANAGEMENT_CAPABILITY_ID, LOCAL_DATA_LIBRARY_CAPABILITY_ID, MEMORY_WRITE_CAPABILITY_ID, MUSIC_CONTROL_CAPABILITY_ID, NOTE_WALL_CAPABILITY_ID, REALITY_BRIDGE_CAPABILITY_ID, SEND_FILE_CAPABILITY_ID, TOOLBOX_MANAGEMENT_CAPABILITY_ID, getInternalCapability } from "./internal-capability-storage";
 import { bridgeConnection, loadBridgeDataItems, loadBridgeShortcutActions, readAllBridgeStateSnapshots, readBridgeStateSnapshot } from "./reality-bridge/storage";
 import { createShortcutCommand, deliverShortcutCommand, waitForShortcutCommand } from "./shortcut-command-client";
 import { loadMemoryEntriesByType, saveMemoryEntry } from "./memory-storage";
@@ -71,7 +71,6 @@ import {
     readLocalDataRecord,
     searchLocalDataRecords,
 } from "./local-data-fs";
-import { makeTimedWakeId, saveTimedWakeSchedule } from "./timed-wake-storage";
 import { resolveUserIdentity } from "./settings-storage";
 import { attachAbortSignal, isAbortError, throwIfAborted } from "./abort-utils";
 import {
@@ -791,7 +790,6 @@ async function executeInternalTool(call: ToolCall, context?: ToolExecutionContex
     if (call.name === "发送文件") return executeSendFileTool(call);
     if (call.name === "角色电脑") return executeAgentComputerTool(call, context);
     if (isRealityBridgeToolName(call.name)) return executeRealityBridgeTool(call, context);
-    if (call.name === "稍后主动联系" || call.name === "设置定时醒来") return executeTimedWakeTool(call, context);
 
     if (call.name !== "写入记忆") return null;
 
@@ -2972,58 +2970,6 @@ async function executeMemoryWriteTool(
     };
 }
 
-async function executeTimedWakeTool(call: ToolCall, context?: ToolExecutionContext): Promise<ToolResult> {
-    const capability = getInternalCapability(TIMED_WAKE_CAPABILITY_ID);
-    if (!capability || !capability.enabled || capability.mode === "off") {
-        return {
-            name: "稍后主动联系",
-            success: false,
-            error: "稍后主动联系能力未启用",
-            userNotice: "稍后主动联系能力未启用",
-        };
-    }
-
-    if (!context?.sessionId || !context.characterId || context.appId !== "chat" || context.sourceEngine !== "chat") {
-        return {
-            name: "稍后主动联系",
-            success: false,
-            error: "当前场景暂不支持稍后主动联系",
-            userNotice: "当前场景暂不支持稍后主动联系",
-        };
-    }
-
-    const intent = cleanToolString(call.args.intent, 300);
-    if (!intent) {
-        return {
-            name: "稍后主动联系",
-            success: false,
-            error: "缺少 intent 参数",
-            userNotice: "缺少主动联系的目的",
-        };
-    }
-
-    const delayMinutes = numberArg(call.args.delayMinutes ?? call.args.delay_minutes, 1, 10080, 15);
-    const now = Date.now();
-    const schedule = {
-        id: makeTimedWakeId(context.sessionId),
-        sessionId: context.sessionId,
-        characterId: context.characterId,
-        createdAt: now,
-        fireAt: now + delayMinutes * 60 * 1000,
-        delayMinutes,
-        intent,
-    };
-    saveTimedWakeSchedule(schedule);
-    // 离线推送兜底：到点时 App 被杀也能由服务端接管生成（动态引入避免模块环）
-    void import("./push-bailout-client").then(m => m.armTimedWakeBailout(schedule)).catch(() => undefined);
-
-    return {
-        name: "稍后主动联系",
-        success: true,
-        data: `已设置稍后主动联系：约 ${delayMinutes} 分钟后到点。\n目的：${intent}`,
-        userNotice: `已设置 ${delayMinutes} 分钟后主动联系`,
-    };
-}
 
 function clampImportance(value: unknown): number {
     const parsed = typeof value === "number" ? value : Number(value);

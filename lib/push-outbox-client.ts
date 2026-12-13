@@ -1,3 +1,5 @@
+import {delivered as proactiveDelivered} from "./proactive/runtime";
+import { controller } from "./delayed-reply/runtime";
 // 离线推送·回端合并：App 打开/回前台时拉取服务端生成的原始输出，
 // 用客户端同一条解析管线（输出正则 → parseAndSaveResponse）落进聊天记录。
 
@@ -10,7 +12,6 @@ import { getActiveAppTags } from "./content-tag-utils";
 import { loadChatMessages, loadChatSessions, reindexSessionMessageOrdersByTime } from "./chat-storage";
 import { hasAccountPushSubscription } from "./push-client";
 import { isPersonalPushCloudActive, loadPersonalPushCloudState, personalPushFetch } from "./personal-push-cloud";
-import { removeTimedWakeSchedule } from "./timed-wake-storage";
 import { appendBridgeFeed } from "./reality-bridge/storage";
 import { loadScreenChatSettings, saveScreenChatAck } from "./reality-bridge/storage";
 
@@ -44,16 +45,6 @@ const OUTBOX_BATCH_SIZE = 20;
 const MAX_OUTBOX_BATCHES_PER_PASS = 10;
 const OUTBOX_FOREGROUND_CHECK_INTERVAL_MS = 5 * 60 * 1000;
 
-function getTimedWakeIdFromTriggerKey(triggerKey: string | null): string | null {
-    if (!triggerKey?.startsWith("timedwake:")) return null;
-    const id = triggerKey.slice("timedwake:".length);
-    return id.trim() || null;
-}
-
-function clearTimedWakeIfHandled(triggerKey: string | null): void {
-    const timedWakeId = getTimedWakeIdFromTriggerKey(triggerKey);
-    if (timedWakeId) removeTimedWakeSchedule(timedWakeId);
-}
 
 export async function consumeServerOutbox(options?: { silent?: boolean; force?: boolean }): Promise<void> {
     if (typeof window === "undefined") return;
@@ -83,6 +74,7 @@ export async function consumeServerOutbox(options?: { silent?: boolean; force?: 
 
             const consumedIds: string[] = [];
             for (const entry of entries) {
+                if (entry.trigger_key?.startsWith("timedwake:")) { consumedIds.push(entry.id); continue; }
                 try {
                     if (entry.trigger_key && handledTriggerKeys.has(entry.trigger_key)) {
                         consumedIds.push(entry.id);
@@ -189,8 +181,13 @@ export async function consumeServerOutbox(options?: { silent?: boolean; force?: 
 
                     const followUpIndex = typeof meta.followUpIndex === "number" ? meta.followUpIndex : undefined;
                     const existingMessages = loadChatMessages(sessionId);
+                    const autonomousMeta=meta as {autonomyKey?:string;snapshotAnchor?:string};
+                    if(autonomousMeta.autonomyKey?.startsWith("auto:") &&
+                       existingMessages.slice().reverse().find(m=>m.role==="user")?.id!==(autonomousMeta.snapshotAnchor||undefined)){
+                        consumedIds.push(entry.id);
+                        continue; // Old snapshot may have been in flight when new user message arrived.
+                    }
                     if (followUpIndex && existingMessages.some(m => m.role === "assistant" && m.followUpIndex === followUpIndex)) {
-                        clearTimedWakeIfHandled(entry.trigger_key);
                         consumedIds.push(entry.id);
                         if (entry.trigger_key) handledTriggerKeys.add(entry.trigger_key);
                         continue;
@@ -202,7 +199,6 @@ export async function consumeServerOutbox(options?: { silent?: boolean; force?: 
                         const createdMs = Date.parse(m.createdAt);
                         return createdMs > armAtMs && createdMs < passStartMs;
                     })) {
-                        clearTimedWakeIfHandled(entry.trigger_key);
                         consumedIds.push(entry.id);
                         if (entry.trigger_key) handledTriggerKeys.add(entry.trigger_key);
                         continue;
@@ -238,8 +234,11 @@ export async function consumeServerOutbox(options?: { silent?: boolean; force?: 
                         existingMessages,
                         { silent: options?.silent !== false, ...(shortcutMarker ? { shortcutMarker } : {}) },
                     );
-                    if (hasVisible && newCount < 10) scheduleFollowUp(sessionId, newCount, stateValues);
-                    clearTimedWakeIfHandled(entry.trigger_key);
+                    if(entry.trigger_key?.startsWith("delay:")){
+                        await proactiveDelivered(sessionId, typeof (meta as {autonomyKey?:string}).autonomyKey==="string" ? (meta as {autonomyKey:string}).autonomyKey : entry.trigger_key);
+                        await controller(sessionId,async()=>{}).delivered(entry.trigger_key);
+                    }
+                    if (!(meta as {proactive?:boolean}).proactive && hasVisible && newCount < 10) scheduleFollowUp(sessionId, newCount, stateValues);
                     consumedIds.push(entry.id);
                     if (entry.trigger_key) handledTriggerKeys.add(entry.trigger_key);
                 } catch (err) {

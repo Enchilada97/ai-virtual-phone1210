@@ -14,7 +14,6 @@ export const SEND_FILE_CAPABILITY_ID = "send_file";
 export const AGENT_COMPUTER_CAPABILITY_ID = "agent_computer";
 export const LOCAL_DATA_LIBRARY_CAPABILITY_ID = "local_data_library";
 export const TOOLBOX_MANAGEMENT_CAPABILITY_ID = "toolbox_management";
-export const TIMED_WAKE_CAPABILITY_ID = "timed_wake";
 export const REALITY_BRIDGE_CAPABILITY_ID = "reality_bridge_send";
 
 export type InternalToolDefinition = {
@@ -83,38 +82,6 @@ const MEMORY_WRITE_USAGE_GUIDE = [
     "如果确定需要写入，请直接输出执行动作指令，不要附加其他内容。",
 ].join("\n");
 
-const TIMED_WAKE_PARAMETER_SCHEMA = JSON.stringify({
-    type: "object",
-    properties: {
-        delayMinutes: {
-            type: "number",
-            description: "从现在开始多少分钟后到点（到点你会被带回来主动联系），必须是正数",
-        },
-        intent: {
-            type: "string",
-            description: "到点后你想主动做什么或想找对方聊什么，用一句话写清楚",
-        },
-    },
-    required: ["delayMinutes", "intent"],
-});
-
-const TIMED_WAKE_USAGE_GUIDE = [
-    "以下是你获取指令的返回结果：",
-    "动作：稍后主动联系",
-    "用途：为当前聊天约定「过一会儿主动联系对方」。这不是睡觉醒来——而是你现在决定隔一段时间再主动找对方；到点后系统会把你当时的想法推回上下文，你再决定发消息还是先不发。",
-    "",
-    "参数：",
-    "- delayMinutes (number): 从现在开始多少分钟后到点，必须大于 0",
-    "- intent (string): 到点后你想主动做什么 / 想找对方聊什么，用一句话说明",
-    "",
-    "规则：",
-    "- 只在你确实打算稍后主动找对方时使用。",
-    "- 同一聊天同时只保留一个约定；新的设置会替换旧的。",
-    "- 到点后不要机械发送，结合上下文判断该不该开口；不合适就静默。",
-    "",
-    "示例：",
-    '[执行动作:稍后主动联系({"delayMinutes":15,"intent":"过15分钟看看对方回了没，如果还合适就轻轻找一句"})]',
-].join("\n");
 
 const NOTE_WALL_USAGE_GUIDE = [
     "以下是你获取指令的返回结果：",
@@ -1260,15 +1227,6 @@ const BUILTIN_INTERNAL_CAPABILITIES: InternalCapabilityConfig[] = [
         createdAt: 0,
         updatedAt: 0,
     },
-    {
-        id: TIMED_WAKE_CAPABILITY_ID,
-        name: "稍后主动联系",
-        description: "让角色约定「过一会儿主动联系对方」：现在设定一个延时与想法，到点后由角色决定主动发消息或静默（不是睡觉醒来）。",
-        enabled: false,
-        mode: "auto",
-        createdAt: 0,
-        updatedAt: 0,
-    },
 ];
 
 export function loadInternalCapabilities(): InternalCapabilityConfig[] {
@@ -1364,14 +1322,6 @@ export function getInternalCapabilityToolDefinition(capability: InternalCapabili
             description: capability.description,
             parameterSchema: "{}",
             usageGuide: TOOLBOX_MANAGEMENT_USAGE_GUIDE,
-        };
-    }
-    if (capability.id === TIMED_WAKE_CAPABILITY_ID) {
-        return {
-            name: capability.name,
-            description: capability.description,
-            parameterSchema: TIMED_WAKE_PARAMETER_SCHEMA,
-            usageGuide: TIMED_WAKE_USAGE_GUIDE,
         };
     }
     if (capability.id === REALITY_BRIDGE_CAPABILITY_ID) {

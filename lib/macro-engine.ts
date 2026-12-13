@@ -25,7 +25,6 @@ export class MacroEngine {
     followUpCount: number = 0;
     followUpDelay: number = 0;
     timedWakeElapsedMinutes: string = "";
-    timedWakeIntent: string = "";
     periodCareContext: string = "";
     timeContext: string = "";
     systemTimeZone: string = "";
@@ -157,7 +156,6 @@ export class MacroEngine {
         if (body === "count") return String(this.followUpCount);
         if (body === "delay") return String(this.followUpDelay);
         if (body === "timedWakeElapsedMinutes" || body === "timedWakeMinutes") return this.timedWakeElapsedMinutes || "0";
-        if (body === "timedWakeIntent") return this.timedWakeIntent || "\x00TRIM\x00";
         if (body === "periodCareContext") return this.periodCareContext || "\x00TRIM\x00";
         if (body === "timeContext") return this.timeContext || buildCharacterTimeContext().timeContext;
         if (body === "systemTimeZone") return this.systemTimeZone || getSystemTimeZone();

@@ -1,3 +1,5 @@
+import {contactPrompt} from "./proactive/decision";
+import { occupied } from "./delayed-reply/state";
 // 离线推送·兜底预约（客户端侧）：
 // 追问排期时把「组装好的完整请求快照」预约到服务端；本地正常触发就撤销，
 // App 被杀则由服务端 cron 到点接管生成并推送。组装用的就是前台同一条
@@ -8,7 +10,7 @@ import { buildChatPromptMessages } from "./chat-engine";
 import { buildProviderRequest, toLlmRequestMessages, type LlmRequestPayload } from "./llm-provider-adapter";
 import { loadChatMessages, loadChatSessions, loadFollowUpSchedule, type ChatMessage, type ChatSession } from "./chat-storage";
 import { hasAccountPushSubscription, isWithinPushQuietHours, loadPushQuietHours, peekAccountPushSubscribed } from "./push-client";
-import { isPersonalPushCloudActive, pushJobsFetch } from "./personal-push-cloud";
+import { isPersonalPushCloudActive, pushJobsFetch, personalPushFetch } from "./personal-push-cloud";
 import {
     buildOfflineShortcutContinuation,
     maybeAppendShortcutCapability,
@@ -21,7 +23,6 @@ import {
     loadMenstrualConfig,
     loadMenstrualRecords,
 } from "./menstrual-storage";
-import { loadTimedWakeSchedules, type TimedWakeSchedule } from "./timed-wake-storage";
 import {
     IDLE_RECONNECT_MAX_CONSECUTIVE,
     loadIdleReconnectRules,
@@ -90,15 +91,6 @@ export type BailoutArmResult =
 function bailoutEnabled(): boolean {
     // 离线任务只写用户自己的个人云；单机自部署与账号站点使用同一链路。
     return typeof window !== "undefined" && isPersonalPushCloudActive();
-}
-
-function resolveTimedWakeElapsedMinutes(schedule: TimedWakeSchedule, history: ChatMessage[]): number {
-    if (schedule.source === "user") {
-        const lastUser = [...history].reverse().find(message => message.role === "user");
-        const lastUserAt = lastUser ? Date.parse(lastUser.createdAt) : schedule.createdAt;
-        return Math.max(1, Math.round((schedule.fireAt - lastUserAt) / 60000));
-    }
-    return Math.max(1, Math.round((schedule.fireAt - schedule.createdAt) / 60000));
 }
 
 /** 本地生成期间给兜底预约续命；返回停止函数。 */
@@ -334,7 +326,8 @@ async function postBailoutJob(input: {
     weixinBotId?: string;
     shortcutContinuation?: OfflineShortcutContinuation | null;
 }): Promise<boolean> {
-    const response = await pushJobsFetch({
+    const send = input.triggerKey.startsWith("delay:") ? (init:RequestInit)=>personalPushFetch("delayed",init) : pushJobsFetch;
+    const response = await send({
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -395,143 +388,9 @@ function buildQuietWindowMeta(): { startMin: number; endMin: number; tzOffsetMin
 /** 冷场重连兜底：按「用户最后一条消息 + 间隔」预约服务端触发；
  *  服务端触发一次后会自动排下一发（连发上限内），用户回复后客户端重挂新周期。 */
 export async function armIdleReconnectBailout(rule: IdleReconnectRule): Promise<BailoutArmResult> {
-    if (!bailoutEnabled()) return { ok: false, reason: "当前环境不支持服务端离线预约" };
-    try {
-        if (!(await hasAccountPushSubscription())) return { ok: false, reason: "当前账号没有可用的离线推送订阅" };
-        const session = loadChatSessions().find(s => s.id === rule.sessionId);
-        if (!session || session.isGroup || session.contactId !== rule.characterId) return { ok: false, reason: "找不到对应的单聊会话" };
-        const history = loadChatMessages(session.id);
-        const lastUser = [...history].reverse().find(m => m.role === "user");
-        if (!lastUser) return { ok: false, reason: "这个会话还没有你的消息，无法计算沉默时间" };
-        const lastUserAt = new Date(lastUser.createdAt).getTime();
-
-        const effectiveConsecutive = rule.lastFiredAt && rule.lastFiredAt > lastUserAt ? rule.consecutiveCount : 0;
-        if (effectiveConsecutive >= IDLE_RECONNECT_MAX_CONSECUTIVE) {
-            // 不再挂新单，把该规则的存量排队任务清干净
-            await cancelBailoutPrefix(`idle:${rule.id}:`);
-            return { ok: false, reason: "已达到连续主动联系上限" };
-        }
-
-        const intervalMs = Math.max(1, rule.intervalMinutes) * 60_000;
-        const nextDueAt = Math.max(
-            lastUserAt + intervalMs,
-            rule.lastFiredAt ? rule.lastFiredAt + intervalMs : 0,
-            rule.suppressedUntil ?? 0,
-        );
-        const fireAt = Math.max(nextDueAt, Date.now() + 30_000);
-        if (isWithinPushQuietHours(fireAt)) {
-            // 首发落在安静时段就不挂（本地醒着时会择机触发），存量任务一并清掉
-            await cancelBailoutPrefix(`idle:${rule.id}:`);
-            return { ok: false, reason: "触发时间落在推送安静时段内" };
-        }
-
-        const elapsedMinutes = Math.max(1, Math.round((fireAt - lastUserAt) / 60000));
-        const { llmMessages, character, config, preset, regexes, userIdentity } = await buildChatPromptMessages(
-            session,
-            history,
-            { appTags: ["chat", "text", "idle_wake"], timedWakeElapsedMinutes: elapsedMinutes },
-        );
-        maybeAppendCallInvite(llmMessages, rule.characterId);
-        maybeAppendShortcutCapability(llmMessages, { continuationAvailable: true });
-        const weixinBotId = maybeAppendWeixinChannel(llmMessages, rule.characterId);
-        const request = buildProviderRequest(config, preset, toLlmRequestMessages(llmMessages));
-        const shortcutContinuation = buildOfflineShortcutContinuation(llmMessages, messages => {
-            const req = buildProviderRequest(config, preset, toLlmRequestMessages(messages));
-            return { url: req.url, headers: req.headers, body: req.body, providerKind: req.providerKind };
-        }, config.enableImageRecognition === true);
-        const remaining = IDLE_RECONNECT_MAX_CONSECUTIVE - effectiveConsecutive - 1;
-        // 先挂后清：POST 本身按同键先删后插（幂等覆盖），挂稳后再清理同前缀的其他旧键
-        //（旧连发序号、服务端续排的 "+" 后缀键）。之前是先清后挂，切后台/杀进程
-        // 发生在清理和重挂之间会把预约整个删空——服务端从此无单可执行。
-        const triggerKey = `idle:${rule.id}:${effectiveConsecutive}`;
-        const posted = await postBailoutJob({
-            triggerKey,
-            kind: "timed_task",
-            executeAtMs: fireAt + 15_000,
-            request,
-            notifyTitle: character.name,
-            weixinBotId,
-            shortcutContinuation,
-            merge: {
-                sessionId: session.id,
-                prevCount: 0,
-                regexes,
-                characterName: character.name,
-                userName: userIdentity?.name ?? "用户",
-                appId: "chat",
-                appTags: ["chat", "text", "idle_wake"],
-                armAt: new Date(fireAt).toISOString(),
-                idleReconnect: { ruleId: rule.id, firedAt: fireAt },
-                ...(remaining > 0 ? { idleRepeat: { intervalMs, remaining, quietWin: buildQuietWindowMeta() } } : {}),
-            },
-        });
-        if (!posted) return { ok: false, reason: "服务端预约接口没有确认成功" };
-        // 清理不阻塞结果：新单已挂稳；旧键偶尔清不掉，下次任一重挂时机会再清
-        void cancelBailoutPrefix(`idle:${rule.id}:`, triggerKey);
-        // 服务端是"生成完才插入下一轮续排任务"——上面的清理可能赶在插入前跑完，
-        // 旧链尾巴漏网就会和新链并存多发一轮。延迟再扫一次兜住这个竞态；
-        // 新链首发至少在 30 秒后才会生成续排任务，10 秒时点不会误伤。
-        window.setTimeout(() => void cancelBailoutPrefix(`idle:${rule.id}:`, triggerKey), 10_000);
-        return { ok: true };
-    } catch (err) {
-        console.warn("[PushBailout] idle reconnect arm failed:", err);
-        return { ok: false, reason: err instanceof Error ? err.message : String(err) };
-    }
+    return {ok:false,reason:"已并入主动联系引擎，请在私聊主动消息中开启"};
 }
 
-/** 定时唤醒（稍后主动联系）兜底：创建/刷新时把到点生成预约到服务端。
- *  "已过X分钟"的语境按预定触发时刻精确烤入。 */
-export async function armTimedWakeBailout(schedule: TimedWakeSchedule): Promise<BailoutArmResult> {
-    if (!bailoutEnabled()) return { ok: false, reason: "当前环境不支持服务端离线预约" };
-    try {
-        if (!(await hasAccountPushSubscription())) return { ok: false, reason: "当前账号没有可用的离线推送订阅" };
-        if (isWithinPushQuietHours(schedule.fireAt)) return { ok: false, reason: "触发时间落在推送安静时段内" };
-        const session = loadChatSessions().find(s => s.id === schedule.sessionId);
-        if (!session || session.isGroup || session.contactId !== schedule.characterId) return { ok: false, reason: "找不到对应的单聊会话" };
-        const history = loadChatMessages(session.id);
-        const elapsedMinutes = resolveTimedWakeElapsedMinutes(schedule, history);
-
-        const wakeTag = schedule.source === "user" ? "user_timed_wake" : "timed_wake";
-        const { llmMessages, character, config, preset, regexes, userIdentity } = await buildChatPromptMessages(
-            session,
-            history,
-            { appTags: ["chat", "text", wakeTag], timedWakeElapsedMinutes: elapsedMinutes, timedWakeIntent: schedule.intent },
-        );
-        maybeAppendCallInvite(llmMessages, schedule.characterId);
-        maybeAppendShortcutCapability(llmMessages, { continuationAvailable: true });
-        const weixinBotId = maybeAppendWeixinChannel(llmMessages, schedule.characterId);
-        const request = buildProviderRequest(config, preset, toLlmRequestMessages(llmMessages));
-        const shortcutContinuation = buildOfflineShortcutContinuation(llmMessages, messages => {
-            const req = buildProviderRequest(config, preset, toLlmRequestMessages(messages));
-            return { url: req.url, headers: req.headers, body: req.body, providerKind: req.providerKind };
-        }, config.enableImageRecognition === true);
-        const posted = await postBailoutJob({
-            triggerKey: `timedwake:${schedule.id}`,
-            kind: "timed_task",
-            executeAtMs: schedule.fireAt + 15_000,
-            request,
-            notifyTitle: character.name,
-            weixinBotId,
-            shortcutContinuation,
-            merge: {
-                sessionId: session.id,
-                prevCount: 0,
-                regexes,
-                characterName: character.name,
-                userName: userIdentity?.name ?? "用户",
-                appId: "chat",
-                appTags: ["chat", "text", wakeTag],
-                armAt: new Date(schedule.fireAt).toISOString(),
-            },
-        });
-        return posted ? { ok: true } : { ok: false, reason: "服务端预约接口没有确认成功" };
-    } catch (err) {
-        console.warn("[PushBailout] timed wake arm failed:", err);
-        return { ok: false, reason: err instanceof Error ? err.message : String(err) };
-    }
-}
-
-/** 经期关怀兜底：预测未来 7 天内的关怀日，为选中的角色各挂一单（每周期幂等）。 */
 export async function armPeriodCareBailouts(): Promise<void> {
     if (!bailoutEnabled()) return;
     try {
@@ -607,12 +466,7 @@ export async function refreshScheduledBailouts(): Promise<void> {
     if (refreshingScheduled || !bailoutEnabled()) return;
     refreshingScheduled = true;
     try {
-        for (const schedule of loadTimedWakeSchedules()) {
-            await armTimedWakeBailout(schedule);
-        }
-        for (const rule of loadIdleReconnectRules()) {
-            await armIdleReconnectBailout(rule);
-        }
+
         await armPeriodCareBailouts();
     } finally {
         refreshingScheduled = false;
@@ -641,4 +495,87 @@ export function cancelFollowUpBailout(sessionId: string, count?: number): void {
                 : { triggerPrefix: `followup:${sessionId}:` },
         ),
     }).catch(() => undefined);
+}
+
+// Upload only when the user opted into personal-cloud execution. Never send
+// a delayed job through the legacy site's shared push gateway.
+export async function armDelayed(id:string,due:number,reserve:(key:string)=>void) {
+    if(!bailoutEnabled() || isWithinPushQuietHours(due) || !(await hasAccountPushSubscription()))return;
+    const session=loadChatSessions().find(s=>s.id===id);
+    if(!session||session.isGroup)return;
+    const history=loadChatMessages(id).filter(m=>!m.isRetracted);
+    const {llmMessages,character,config,preset,regexes,userIdentity}=await buildChatPromptMessages(session,history,{appTags:["chat","text"]});
+    const request=buildProviderRequest(config,preset,toLlmRequestMessages(llmMessages));
+    const triggerKey="delay:"+crypto.randomUUID();
+    reserve(triggerKey);
+    const ok=await postBailoutJob({triggerKey,kind:"timed_task",executeAtMs:due+15000,request,
+        notifyTitle:character.name,merge:{sessionId:id,prevCount:0,regexes,characterName:character.name,
+          userName:userIdentity?.name??"用户",appId:"chat",appTags:["chat","text"]}});
+    if(!ok)throw Error("云端预约未确认，请检查个人云版本");
+}
+
+export async function armProactive(id:string,reason:string,reserve:(key:string)=>void){
+ if(!bailoutEnabled()||!(await hasAccountPushSubscription()))throw Error("需要启用个人云和推送订阅");
+ const session=loadChatSessions().find(s=>s.id===id);
+ if(!session||session.isGroup)throw Error("无单聊会话");
+ const history=loadChatMessages(id).filter(m=>!m.isRetracted);
+ const {llmMessages,character,config,preset,regexes,userIdentity}=await buildChatPromptMessages(session,history,{appTags:["chat","text"]});
+ llmMessages.unshift({role:"system",content:contactPrompt(reason)});
+ const request=buildProviderRequest(config,preset,toLlmRequestMessages(llmMessages));
+ const key="delay:"+crypto.randomUUID();reserve(key);
+ if(!await postBailoutJob({triggerKey:key,kind:"timed_task",executeAtMs:Date.now()+15000,request,notifyTitle:character.name,
+ merge:{sessionId:id,prevCount:0,regexes,characterName:character.name,userName:userIdentity?.name??"用户",appId:"chat",appTags:["chat","text"],proactive:true}}))
+ throw Error("主动消息云端预约未确认");
+}
+
+// Publish one bounded autonomous profile. All evaluations are rule-based; only
+// accepted contacts call the configured model. Keys/config remain encrypted by
+// the personal-cloud gateway, never copied to the shared site's environment.
+export async function armAutonomy(id:string,reserve:(key:string)=>void){
+ if(!bailoutEnabled()||!(await hasAccountPushSubscription()))throw Error("需要个人云及推送订阅");
+ const [{config:contactConfig,state:contactState},{loadOwnerCalendarPlans}]=await Promise.all([
+   import("./proactive/storage"),import("./calendar-storage")]);
+ const c=contactConfig(id),session=loadChatSessions().find(s=>s.id===id);
+ if(!c.enabled||!c.cloud||!session||session.isGroup)throw Error("自主联系未启用");
+ const history=loadChatMessages(id).filter(m=>!m.isRetracted);
+ const last=history.slice().reverse().find(m=>m.role==="user"||m.role==="assistant");
+ if(!last||last.role==="user"||occupied(id))throw Error("存在待回复消息");
+ const {llmMessages,character,config,preset,regexes,userIdentity}=await buildChatPromptMessages(session,history,{appTags:["chat","text"]});
+ llmMessages.unshift({role:"system",content:contactPrompt("根据之后的生活状态自然联系，不必立即说话")});
+ const now=Date.now(),zone=character.timeZone||Intl.DateTimeFormat().resolvedOptions().timeZone;
+ // Convert calendar wall times using the character's IANA timezone (not host timezone).
+ const stamp=(date:string,time:string)=>{
+   const [y,m,d]=date.split("-").map(Number),[h,min]=time.split(":").map(Number);
+   const target=Date.UTC(y,m-1,d,h,min);
+   let value=target;
+   for(let i=0;i<3;i++){
+     const parts=new Intl.DateTimeFormat("en-CA",{timeZone:zone,year:"numeric",month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit",hourCycle:"h23"}).formatToParts(value);
+     const n=(k:string)=>Number(parts.find(p=>p.type===k)?.value);
+     const actual=Date.UTC(n("year"),n("month")-1,n("day"),n("hour"),n("minute"));
+     value+=target-actual;
+   }
+   return value;
+ };
+ const s=contactState(id);
+ const events=loadOwnerCalendarPlans("character",character.id).flatMap(p=>p.items).map(e=>({
+   id:e.id,title:e.title,start:stamp(e.date,e.startTime),end:stamp(e.date,e.endTime),
+   busy:/会议|驾驶|睡|实验|上课|录音/.test(e.title)
+ })).filter(e=>e.end>now-3600000&&e.start<now+86400000).slice(0,50);
+ const autonomy:import("./proactive/cloud-policy").CloudProfile={
+   version:1,session:id,expires:now+86400000,timezone:zone,userTimezone:Intl.DateTimeFormat().resolvedOptions().timeZone,
+   lastInteraction:Date.parse(last.createdAt),lastContact:s.last,attempts:s.anchor===history.slice().reverse().find(m=>m.role==="user")?.id?s.unanswered:0,
+   seen:s.seen,daily:c.daily,gap:c.gap,limit:c.unanswered,initiative:c.initiative,share:c.share,affection:c.affection,
+   quiet:loadPushQuietHours(),intent:s.intent,events
+ };
+ const triggerKey="auto:"+crypto.randomUUID();
+ reserve(triggerKey);
+ const request=buildProviderRequest(config,preset,toLlmRequestMessages(llmMessages));
+ const response=await personalPushFetch("autonomy",{method:"POST",body:JSON.stringify({
+   triggerKey,kind:"timed_task",executeAt:new Date(now+60000).toISOString(),
+   payload:{request,notify:{title:character.name,url:"/"},autonomy,merge:{
+     sessionId:id,prevCount:0,regexes,characterName:character.name,userName:userIdentity?.name??"用户",
+     appId:"chat",appTags:["chat","text"],proactive:true,autonomyKey:triggerKey,snapshotAnchor:history.slice().reverse().find(m=>m.role==="user")?.id||""
+   }}
+ })});
+ if(!response.ok)throw Error("自主生活快照未确认，请检查云函数和数据库版本");
 }
