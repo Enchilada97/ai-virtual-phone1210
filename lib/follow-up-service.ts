@@ -1,4 +1,4 @@
-import {pollProactive} from "./proactive/runtime";
+import {pollProactive,cancelProactive} from "./proactive/runtime";
 import {config as proactiveConfig} from "./proactive/storage";
 import { controller, inRoom } from "./delayed-reply/runtime";
 import { occupied,pendingState,scope,read as readDelay } from "./delayed-reply/state";
@@ -260,6 +260,8 @@ export async function requestBackgroundChatReply(sessionId: string, delayedBatch
 
 /** Cancel any pending follow-up for a session (called when user sends a message). */
 export function cancelFollowUp(sessionId: string) {
+    // Shared send hook covers text, images, voice, stickers and money cards.
+    void cancelProactive(sessionId).catch(error=>console.warn("[Autonomy] cancellation pending",error));
     clearFollowUpSchedule(sessionId);
     cancelFollowUpBailout(sessionId);
     // 用户发了消息：冷场重连计数清零，按新周期重挂服务端预约
